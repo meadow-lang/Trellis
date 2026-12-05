@@ -1,0 +1,38 @@
+-- Trellis.Halt: answering early, from anywhere in a handler.
+--
+--   fun show (r : Request) =
+--     let id = need (text 400 "no such id\n") (paramInt "id" r) in
+--     ...
+--
+-- A handler that finds it cannot go on -- a parameter missing, a body that is
+-- not JSON, a user not signed in -- answers with `stop`, however deep it is,
+-- and that response is the request's. The router (`Trellis.Router`) handles
+-- `Halt` around every route, so a route's handler may perform it with nothing
+-- else to do; `halting` handles it around any other handler.
+
+use Trellis.Response (Response)
+use Trellis.Request (Request)
+
+@pub effect Halt {
+  halt : Response -> ()
+}
+
+-- Answer `r`, and go no further.
+@pub fun stop (r : Response) : a ! { Halt | e } = never (halt r)
+
+-- What `m` holds, or else answer `otherwise`.
+@pub fun need (otherwise : Response) (m : Maybe a) : a ! { Halt | e } =
+  match m with | Just x -> x | None -> stop otherwise
+
+-- What `r` holds, or else answer what `otherwise` makes of why not.
+@pub fun needOk (otherwise : String -> Response) (r : Result String a) : a ! { Halt | e } =
+  match r with | Ok x -> x | Err why -> stop (otherwise why)
+
+-- `h`, with any response it stops with as its answer.
+@pub fun halting (h : Request -> Response ! { Halt | e }) : Request -> Response ! e =
+  \(req : Request) -> handle h req with { halt r k -> r }
+
+-- The result of an operation that is never resumed, at any type: it is never
+-- called, as `halt` never returns; were it, it would loop rather than read
+-- out of bounds.
+fun never (u : ()) : a = never u

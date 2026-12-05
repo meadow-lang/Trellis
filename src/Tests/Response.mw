@@ -1,0 +1,104 @@
+-- Building responses, cookies, and what may be sent.
+
+use Std.Test (assertEq, assertTrue, assertFalse)
+use Std.Json as J
+use Std.String as S
+use Trellis.Response
+
+@test fun eachHelperSaysItsType () =
+  let a =
+    assertEq
+      (responseHeader "content-type" (text 200 "hi"))
+      (Just "text/plain; charset=utf-8")
+      "text"
+  in
+  let b =
+    assertEq
+      (responseHeader "Content-Type" (html 200 "<p>"))
+      (Just "text/html; charset=utf-8")
+      "html"
+  in
+  let j = json 201 (J.jObject [("ok", J.jBool True)]) in
+  let c = assertEq (j.status, responseText j) (201, "{\"ok\":true}") "json" in
+  assertEq (responseHeader "Content-Type" j) (Just "application/json") "json's type"
+
+@test fun aRedirectSaysWhere () =
+  let r = redirect "/login" in
+  let a = assertEq (r.status, responseHeader "Location" r) (302, Just "/login") "302" in
+  let s = redirectWith 303 "/x" in
+  assertEq s.status 303 "another status"
+
+@test fun setHeaderReplacesWhateverTheCase () =
+  let r = text 200 "" |> withHeader "X-A" "1" |> withHeader "x-a" "2" |> setHeader "X-a" "3" in
+  assertEq (map snd (filter (\h -> fst h != "Content-Type") r.headers)) ["3"] "one left"
+
+@test fun aCookieHasSafeDefaults () =
+  assertEq
+    (cookieHeader (newCookie "session" "abc"))
+    "session=abc; Path=/; HttpOnly; SameSite=Lax"
+    "defaults"
+
+@test fun aCookiesAttributesAreWrittenAsGiven () =
+  let c =
+    {
+      newCookie "id" "7" | maxAge = Just 3600,
+      secure = True,
+      domain = Just "example.com",
+      sameSite = SameSite.Strict
+    }
+  in
+  let a =
+    assertEq
+      (cookieHeader c)
+      "id=7; Path=/; Domain=example.com; Max-Age=3600; Secure; HttpOnly; SameSite=Strict"
+      "every attribute"
+  in
+  let b =
+    assertEq
+      (cookieHeader { newCookie "x" "" | sameSite = SameSite.NoRestriction, httpOnly = False })
+      "x=; Path=/; Secure; SameSite=None"
+      "None is Secure"
+  in assertEq
+       (cookieHeader (expireCookie "x"))
+       "x=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+       "expired"
+
+@test fun aCookieCannotAddAnAttributeOrAHeader () =
+  let c =
+    {
+      newCookie "a=b; c" "v; Domain=evil.example\r\nSet-Cookie: x=1"
+        | path = Just "/; Secure\r\nX: 1"
+    }
+  in
+  let h = cookieHeader c in
+  let a = assertFalse (S.contains "\r" h or S.contains "\n" h) "no line break" in
+  let b =
+    assertEq (filter (\p -> S.startsWith "Domain" (S.trim p)) (S.split ";" h)) [] "no domain"
+  in
+  let d = assertTrue (isOk (checkResponse (setCookie c (text 200 "")))) "sendable" in
+  assertEq
+    h
+    "a%3Db%3B%20c=v%3B%20Domain%3Devil.example%0D%0ASet-Cookie%3A%20x%3D1; Path=/%3B%20Secure%0D%0AX:%201; HttpOnly; SameSite=Lax"
+    "encoded"
+
+@test fun aHeaderWithALineBreakIsRefused () =
+  let a = assertTrue (isOk (checkResponse (text 200 "x" |> withHeader "X-Ok" "a\tb"))) "a tab" in
+  let b =
+    assertFalse
+      (isOk (checkResponse (text 200 "x" |> withHeader "X-Evil" "a\r\nSet-Cookie: s=1")))
+      "CR LF"
+  in
+  let c = assertFalse (isOk (checkResponse (redirect "/x\nLocation: /evil"))) "LF alone" in
+  let nul = S.fromBytes #[toUInt8 97, toUInt8 0] in
+  let d = assertFalse (isOk (checkResponse (text 200 "x" |> withHeader "X-Nul" nul))) "NUL" in
+  let e =
+    assertFalse (isOk (checkResponse (text 200 "x" |> withHeader "Bad Name" "v"))) "a space"
+  in
+  let f = assertFalse (isOk (checkResponse (text 200 "x" |> withHeader "" "v"))) "no name" in
+  let g = assertFalse (isOk (checkResponse (status 42))) "a status of two digits" in
+  assertEq
+    (filter (\n -> isOk (checkResponse (status n))) [100, 101, 199, 1000])
+    []
+    "1xx is the server's"
+
+fun isOk (r : Result a b) : Bool = match r with | Ok _ -> True | Err _ -> False

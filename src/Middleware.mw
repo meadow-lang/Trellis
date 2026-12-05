@@ -1,0 +1,209 @@
+-- Trellis.Middleware: functions from a handler to a handler.
+--
+--   router routes
+--     |> recover
+--     |> cors corsDefaults
+--     |> securityHeaders
+--     |> timing
+--     |> logRequests
+--
+-- Each wraps the handler it is given, so the last applied is the outermost:
+-- above, `logRequests` sees every request first and every response last.
+
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Maybe as M
+use Std.Log as Log
+use Std.Log (Log)
+use Std.Time as Time
+use Std.Time (Time)
+use Std.Thread as Thread
+use Std.Exn (Exn)
+use Trellis.Request (Request, header)
+use Trellis.Response (Response, text, status, setHeader, withHeader, responseHeader)
+
+-- What a failure answers: nothing about what failed.
+@pub fun internalError () : Response = text 500 "internal server error\n"
+
+-- --- failures ----------------------------------------------------------------
+
+-- `h`, with what it raises (`Std.Exn.raise`) answered `500 Internal Server
+-- Error`. What was raised is logged, at the error level, and not sent: a
+-- client learns that something failed, not what.
+--
+-- On Silo, until a bug there is fixed, a raise answered here under
+-- `logRequests` or `timing` brings the process down after the 500 is sent:
+-- leave those two out of a stack with `recover` there. Glade is not affected.
+@pub fun recover (h : Request -> Response ! { Exn String, Log | e })
+    : Request -> Response ! { Log | e } =
+  \(req : Request) ->
+    handle h req with {
+      throw why k ->
+        (let u = Log.error "${req.method} ${clean req.path} failed: ${clean why}" in
+         internalError ())
+    }
+
+-- `h`, on a thread of its own for each request, so that a failure no handler
+-- can catch -- a division by zero, a pattern no case matched, an index out of
+-- range -- answers `500 Internal Server Error` instead of ending the
+-- connection with no answer. The request, and the response, are copied
+-- between the threads; what `h` captures has to be something a thread may be
+-- given (a `TVar` may; a `Ref` may not). The handler's thread is cancelled
+-- if the request's is -- by the server's deadline, say -- so isolated work
+-- ends with its request.
+@pub fun isolate (h : Request -> Response ! Eff) : Request -> Response ! Eff =
+  \(req : Request) ->
+    (let answers = Thread.newChannel () in
+     let got =
+       Thread.bracket
+         (\() ->
+           Thread.spawn (\() ->
+             (let u = Thread.defer (\() -> Thread.send answers None) in
+              Thread.send answers (Just (h req)))))
+         (\t -> Thread.cancel t)
+         (\t -> Thread.receive answers)
+     in match got with
+        | Just resp -> resp
+        | None ->
+            (let u = Log.error "${req.method} ${clean req.path} failed in its handler" in
+             internalError ()))
+
+-- --- limits ------------------------------------------------------------------
+
+-- `h`, for requests whose body is at most `most` bytes; `413 Content Too
+-- Large` for the rest. `Trellis.Server` refuses such a body before reading
+-- it, which is better; this is for a server that reads it first, as
+-- `Std.Http`'s does.
+@pub fun limitBody (most : Int) (h : Request -> Response ! e) : Request -> Response ! e =
+  \(req : Request) ->
+    if bytesLength req.body > most then text 413 "the body is too large\n" else h req
+
+-- --- logging and timing ------------------------------------------------------
+
+-- `h`, logging each request at the info level when it is answered: its
+-- method, its path (not its query, where secrets are sometimes sent), the
+-- status and how long it took. `GET /users/7 200 1.21ms`
+@pub fun logRequests (h : Request -> Response ! { Log, Time | e })
+    : Request -> Response ! { Log, Time | e } =
+  \(req : Request) ->
+    (let began = Time.monotonic () in
+     let resp = h req in
+     let took = Time.monotonic () - began in
+     let u =
+       Log.info "${clean req.method} ${clean req.path} ${show resp.status} ${Time.formatNanos took}"
+     in resp)
+
+-- `h`, saying how long it took in a `Server-Timing` header, which a
+-- browser's tools show: `Server-Timing: app;dur=1.207`, in milliseconds.
+@pub fun timing (h : Request -> Response ! { Time | e }) : Request -> Response ! { Time | e } =
+  \(req : Request) ->
+    (let began = Time.monotonic () in
+     let resp = h req in
+     let micros = (Time.monotonic () - began) / 1000 in
+     withHeader "Server-Timing" "app;dur=${show (micros / 1000)}.${pad3 (micros % 1000)}" resp)
+
+fun pad3 (n : Int) : String =
+  if n < 10 then "00${show n}" else if n < 100 then "0${show n}" else show n
+
+-- `s` with its control characters as `?`, so that what a client sent cannot
+-- forge a line of the log.
+@pub fun clean (s : String) : String =
+  S.fromBytes
+    (V.toArray
+       (V.map
+          (\b -> (let n = toInt b in if n < 32 or n == 127 then toUInt8 63 else b))
+          (V.fromArray (S.toBytes s))))
+
+-- --- headers -----------------------------------------------------------------
+
+-- `h`, its responses saying what a browser should not allow them -- each
+-- unless the response says otherwise itself:
+--
+--   X-Content-Type-Options: nosniff          a type is not guessed
+--   X-Frame-Options: DENY                    not shown in another site's frame
+--   Content-Security-Policy: default-src 'self'; frame-ancestors 'none'
+--   Referrer-Policy: no-referrer
+--   Cross-Origin-Opener-Policy: same-origin
+@pub fun securityHeaders (h : Request -> Response ! e) : Request -> Response ! e =
+  \(req : Request) ->
+    V.foldl
+      (\resp nv ->
+        (match nv with
+         | (name, value) ->
+             if M.isSome (responseHeader name resp) then resp else withHeader name value resp))
+      (h req)
+      [
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+        ("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'"),
+        ("Referrer-Policy", "no-referrer"),
+        ("Cross-Origin-Opener-Policy", "same-origin")
+      ]
+
+-- --- CORS --------------------------------------------------------------------
+
+-- Which other sites' pages may call this one from a browser. An origin is
+-- written as a browser sends it, `https://example.com`; `"*"` is any origin,
+-- but never with `credentials`, where only those named are let in.
+@pub record Cors = {
+  origins : [String],
+  methods : [String],
+  headers : [String],
+  credentials : Bool,
+  maxAge : Int
+}
+
+-- Any origin, the usual methods, `Content-Type`, no credentials, and a
+-- preflight remembered for ten minutes.
+@pub def corsDefaults : Cors =
+  Cors {
+    origins = ["*"],
+    methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+    headers = ["Content-Type"],
+    credentials = False,
+    maxAge = 600
+  }
+
+-- `h`, answering CORS: a preflight (`OPTIONS` with
+-- `Access-Control-Request-Method`) is answered `204` here, and every other
+-- request with an `Origin` is answered by `h`, with
+-- `Access-Control-Allow-Origin` added if the origin is let in. An origin that
+-- is not gets no CORS headers, and the browser keeps the response from the
+-- page that asked.
+--
+-- Apply it once, around everything it is to cover. Nested -- a `cors` around
+-- a group's handler and another around the whole router -- the outer one
+-- answers every preflight before the inner is reached, and a response passes
+-- through both, so it says what the outer one lets in, not the inner. And
+-- `corsDefaults` lets any site's page call every route: for an API that
+-- changes anything, name the origins.
+@pub fun cors (c : Cors) (h : Request -> Response ! e) : Request -> Response ! e =
+  \(req : Request) ->
+    match header "Origin" req with
+    | None -> h req
+    | Just origin ->
+        (let allowed = allowedOrigin c origin in
+         if req.method == "OPTIONS" and M.isSome (header "Access-Control-Request-Method" req) then
+           (match allowed with
+            | None -> withHeader "Vary" "Origin" (status 204)
+            | Just o ->
+                status 204
+                  |> allowing c o
+                  |> setHeader "Access-Control-Allow-Methods" (S.join ", " c.methods)
+                  |> setHeader "Access-Control-Allow-Headers" (S.join ", " c.headers)
+                  |> setHeader "Access-Control-Max-Age" (show c.maxAge))
+         else
+           (match allowed with
+            | None -> withHeader "Vary" "Origin" (h req)
+            | Just o -> allowing c o (h req)))
+
+fun allowing (c : Cors) (o : String) (r : Response) : Response =
+  let withOrigin = setHeader "Access-Control-Allow-Origin" o r in
+  let varied = if o == "*" then withOrigin else withHeader "Vary" "Origin" withOrigin in
+  if c.credentials then setHeader "Access-Control-Allow-Credentials" "true" varied else varied
+
+-- What `Access-Control-Allow-Origin` says to `origin`, if it is let in.
+fun allowedOrigin (c : Cors) (origin : String) : Maybe String =
+  if V.elem origin c.origins and origin != "*" then Just origin
+  else if V.elem "*" c.origins and not c.credentials then Just "*"
+  else None

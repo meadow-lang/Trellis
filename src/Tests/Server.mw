@@ -1,0 +1,596 @@
+-- The server, over real sockets on 127.0.0.1: what it answers, and what it
+-- refuses.
+
+use Std.Test (assertEq, assertTrue, assertFalse)
+use Std.Net as Net
+use Std.Http as Http
+use Std.Thread as Thread
+use Std.Time as Time
+use Std.Json as J
+use Std.String as S
+use Std.Maybe as M
+use Std.Log as Log
+use Std.Exn (Exn, raise)
+use Std.Stm (newTVarIO, readTVarIO, atomically, readTVar, writeTVar)
+use Trellis.Request
+use Trellis.Response
+use Trellis.Router
+use Trellis.Server (Config, defaults, serveOn, httpDate, reason)
+use Trellis.Middleware (isolate, recover, logRequests, timing)
+
+-- `act` of the port a server of `h` listens on, the server stopped after.
+fun withServer (cfg : Config) (h : Request -> Response ! Eff) (act : Int -> a ! Eff) : a ! Eff =
+  match Net.listen "127.0.0.1" 0 with
+  | Err why -> act 0
+  | Ok l ->
+      (let p = (match Net.port l with | Ok p -> p | Err _ -> 0) in
+       let t = Thread.spawn (\() -> Log.silenced (\() -> serveOn cfg l h)) in
+       let r = act p in
+       let x = Net.closeListener l in
+       let y = Thread.await t in
+       r)
+
+-- `raw` sent as it is, and everything the server answers until it closes.
+fun exchange (port : Int) (raw : String) : String ! Eff =
+  match Net.connect "127.0.0.1" port with
+  | Err why -> "cannot connect: ${why}"
+  | Ok c ->
+      (let w = Net.writeText c raw in
+       let got = readAll c bytesEmpty in
+       let x = Net.close c in
+       S.fromBytes got)
+
+fun readAll (c : Net.Stream) (have : #[UInt8]) : #[UInt8] ! Eff =
+  match Net.read c 65536 with
+  | Err _ -> have
+  | Ok more -> if bytesLength more == 0 then have else readAll c (bytesConcat have more)
+
+fun statusOf (raw : String) : String = S.take raw 12
+
+fun get (port : Int) (path : String) : Result String Http.Response ! Eff =
+  Http.get "http://127.0.0.1:${show port}${path}"
+
+def small : Config = { defaults | maxBody = 64, maxHead = 1024, timeout = 5000 }
+
+fun echo (r : Request) : Response =
+  text 200 "${r.method} ${r.path} ${r.query} ${bodyText r}" |> withHeader "X-Remote" r.remote
+
+fun okOf (r : Result String a) : Maybe a = match r with | Ok x -> Just x | Err _ -> None
+
+fun statusCode (r : Result String Http.Response) : Maybe Int =
+  M.map (\(x : Http.Response) -> x.status) (okOf r)
+
+@test fun aRequestIsAnswered () =
+  withServer small echo (\p ->
+    match Http.request "POST" "http://127.0.0.1:${show p}/a%20b?x=1" [] (S.toBytes "hello") with
+    | Err why -> assertEq why "" "the request"
+    | Ok resp ->
+        (let a = assertEq resp.status 200 "200" in
+         let b = assertEq (Http.bodyText resp) "POST /a%20b x=1 hello" "the body" in
+         let c = assertTrue (M.isSome (Http.header "date" resp.headers)) "a Date" in
+         assertTrue
+           (S.startsWith "127.0.0.1" (M.unwrapOr "" (Http.header "x-remote" resp.headers)))
+           "the client's address"))
+
+@test fun aJsonApiAnswersJson () =
+  let app =
+    router
+      [post "/echo" (\(r : Request) ->
+         match jsonBody r with
+         | Ok v -> json 200 (J.jObject [("got", v)])
+         | Err why -> jsonError 400 why)]
+  in withServer small app (\p ->
+       (let good = Http.post "http://127.0.0.1:${show p}/echo" "application/json" "[1,2]" in
+        let bad = Http.post "http://127.0.0.1:${show p}/echo" "application/json" "[1," in
+        let a =
+          assertEq
+            (M.map (\(r : Http.Response) -> (r.status, Http.bodyText r)) (okOf good))
+            (Just (200, "{\"got\":[1,2]}"))
+            "parsed"
+        in assertEq (statusCode bad) (Just 400) "not JSON"))
+
+-- --- limits ------------------------------------------------------------------
+
+@test fun aLengthOverTheLimitIs413WithoutReadingIt () =
+  withServer small echo (\p ->
+    (let big = S.repeat "x" 1000 in
+     match Http.request "POST" "http://127.0.0.1:${show p}/" [] (S.toBytes big) with
+     | Err why -> assertEq why "" "the request"
+     | Ok resp -> assertEq resp.status 413 "413"))
+
+@test fun aChunkedBodyOverTheLimitIs413 () =
+  withServer small echo (\p ->
+    (let chunk = S.repeat "y" 40 in
+     let raw =
+       "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n28\r\n${chunk}\r\n28\r\n${chunk}\r\n0\r\n\r\n"
+     in
+     let under =
+       "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+     in
+     let a = assertEq (statusOf (exchange p raw)) "HTTP/1.1 413" "over" in
+     let answer = exchange p under in
+     let b = assertEq (statusOf answer) "HTTP/1.1 200" "under" in
+     assertTrue (S.endsWith "POST /  hello world" answer) answer))
+
+@test fun aHeadTooLargeIs431WithItsOwnReason () =
+  withServer small echo (\p ->
+    (let raw = "GET / HTTP/1.1\r\nHost: x\r\nX-Big: ${S.repeat "z" 2000}\r\n\r\n" in
+     let a =
+       assertTrue
+         (S.startsWith "HTTP/1.1 431 Request Header Fields Too Large\r\n" (exchange p raw))
+         "431"
+     in assertEq
+          (reason 505, reason 413)
+          ("HTTP Version Not Supported", "Content Too Large")
+          "phrases"))
+
+@test fun aRequestPastItsDeadlineIsClosed () =
+  let cfg = { small | deadline = 300, timeout = 20000 } in
+  withServer cfg echo (\p ->
+    (let began = Time.monotonic () in
+     let answer = exchange p "GET / HTTP/1.1\r\nHost: x\r\n" in
+     let took = (Time.monotonic () - began) / 1000000 in
+     let a = assertEq answer "" "closed, unanswered" in
+     assertTrue (took < 10000) "long before the read timeout: ${show took}ms"))
+
+-- How many bytes `c` gives before it ends, counting no further than `most`.
+fun countUpTo (c : Net.Stream) (got : Int) (most : Int) : Int ! Eff =
+  if got >= most then got
+  else
+    (match Net.read c 65536 with
+     | Err _ -> got
+     | Ok more -> if bytesLength more == 0 then got else countUpTo c (got + bytesLength more) most)
+
+-- An answer that never ends, to a client that does not read it: the write
+-- waits on the client, and the deadline ends it.
+@test fun aSlowReaderIsCutOffAtTheDeadline () =
+  let chunk = S.toBytes (S.repeat "0123456789abcdef" 4096) in
+  let cfg = { small | deadline = 300 } in
+  withServer cfg (\(r : Request) -> stream 200 "text/plain" (\() -> Just chunk)) (\p ->
+    match Net.connect "127.0.0.1" p with
+    | Err why -> assertEq why "" "connect"
+    | Ok c ->
+        (let w = Net.writeText c "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" in
+         let z = Time.sleep 1500 in
+         let t = Net.setTimeout c 5000 in
+         let got = countUpTo c 0 268435456 in
+         let x = Net.close c in
+         assertTrue (got < 268435456) "the answer was cut short: ${show got} bytes"))
+
+@test fun connectionsPastTheLimitWait () =
+  let cfg = { small | maxConnections = 1 } in
+  withServer cfg echo (\p ->
+    match (Net.connect "127.0.0.1" p, Net.connect "127.0.0.1" p) with
+    | (Ok first, Ok second) ->
+        (let w = Net.writeText first "GET /first HTTP/1.1\r\nHost: x\r\n" in
+         let z = Time.sleep 200 in
+         let v =
+           Net.writeText second "GET /second HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+         in
+         let t = Net.setTimeout second 500 in
+         let early = readAll second bytesEmpty in
+         let a = assertEq (bytesLength early) 0 "the second waits" in
+         let x = Net.close first in
+         let u = Net.setTimeout second 5000 in
+         let later = S.fromBytes (readAll second bytesEmpty) in
+         let y = Net.close second in
+         assertTrue (S.endsWith "GET /second  " later) "then is answered: ${later}")
+    | _ -> assertTrue False "connect")
+
+-- --- framing -----------------------------------------------------------------
+
+@test fun anAmbiguousLengthIsRefused () =
+  withServer small echo (\p ->
+    (let both =
+       "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+     in
+     let two = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd" in
+     let word = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: three\r\n\r\nabc" in
+     let sign = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +3\r\n\r\nabc" in
+     let gzip = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n" in
+     let spaced = "GET / HTTP/1.1\r\nHost : x\r\n\r\n" in
+     let folded = "GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n  folded\r\n\r\n" in
+     let old = "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" in
+     let a = assertEq (statusOf (exchange p both)) "HTTP/1.1 400" "both" in
+     let b = assertEq (statusOf (exchange p two)) "HTTP/1.1 400" "two lengths" in
+     let c = assertEq (statusOf (exchange p word)) "HTTP/1.1 400" "not digits" in
+     let d = assertEq (statusOf (exchange p sign)) "HTTP/1.1 400" "a sign" in
+     let e = assertEq (statusOf (exchange p gzip)) "HTTP/1.1 501" "not chunked" in
+     let f = assertEq (statusOf (exchange p spaced)) "HTTP/1.1 400" "a space before the colon" in
+     let g = assertEq (statusOf (exchange p old)) "HTTP/1.1 400" "chunked from HTTP/1.0" in
+     assertEq (statusOf (exchange p folded)) "HTTP/1.1 400" "folded"))
+
+fun chunked (sizeLine : String) : String =
+  "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n${sizeLine}\r\nhello\r\n0\r\n\r\n"
+
+@test fun aChunkSizeLineIsRfc9112s () =
+  withServer small echo (\p ->
+    (let ok (l : String) = statusOf (exchange p (chunked l)) in
+     let a = assertEq (ok "5") "HTTP/1.1 200" "a size" in
+     let b = assertEq (ok "5;name") "HTTP/1.1 200" "an extension" in
+     let c = assertEq (ok "5 ; a=b ;c=\"x y\\\"z\"") "HTTP/1.1 200" "values, spaces, quotes" in
+     let refused =
+       filter (\l -> ok l != "HTTP/1.1 400") [
+         "5 ", " 5", "+5", "0x5", "5;", "5;=b", "5;a=", "5;a=\"open", "5;a b", "5,a",
+         "5;a=b${S.fromBytes #[toUInt8 1]}", "5;${S.repeat "a" 300}"
+       ]
+     in assertEq refused [] "each refused"))
+
+@test fun aTrailerIsCheckedAsAHeaderIs () =
+  withServer small echo (\p ->
+    (let withTrailer (t : String) =
+       statusOf
+         (exchange
+            p
+            "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n0\r\n${t}\r\n")
+     in
+     let a = assertEq (withTrailer "X-Sum: 1\r\n") "HTTP/1.1 200" "a field" in
+     let b = assertEq (withTrailer "no colon\r\n") "HTTP/1.1 400" "not a field" in
+     assertEq (withTrailer "Bad Name: 1\r\n") "HTTP/1.1 400" "not a token"))
+
+@test fun aChunkMustEndWithALineEnd () =
+  withServer small echo (\p ->
+    (let raw =
+       "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXY0\r\n\r\n"
+     in assertEq (statusOf (exchange p raw)) "HTTP/1.1 400" "400"))
+
+-- --- the request line and Host -----------------------------------------------
+
+@test fun theTargetAndHostAreChecked () =
+  withServer small echo (\p ->
+    (let a =
+       assertEq
+         (statusOf (exchange p "GET /a\tb HTTP/1.1\r\nHost: x\r\n\r\n"))
+         "HTTP/1.1 400"
+         "a tab"
+     in
+     let b =
+       assertEq
+         (statusOf (exchange p "GET /a${S.fromBytes #[toUInt8 127]} HTTP/1.1\r\nHost: x\r\n\r\n"))
+         "HTTP/1.1 400"
+         "DEL"
+     in
+     let c = assertEq (statusOf (exchange p "GET / HTTP/1.1\r\n\r\n")) "HTTP/1.1 400" "no Host" in
+     let d =
+       assertEq
+         (statusOf (exchange p "GET / HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n"))
+         "HTTP/1.1 400"
+         "two"
+     in
+     let e =
+       assertEq
+         (statusOf (exchange p "GET / HTTP/1.1\r\nHost: a/b\r\n\r\n"))
+         "HTTP/1.1 400"
+         "a path"
+     in
+     let f =
+       assertEq
+         (statusOf (exchange p "GET / HTTP/1.1\r\nHost: u@h\r\n\r\n"))
+         "HTTP/1.1 400"
+         "a user"
+     in
+     let g =
+       assertEq
+         (statusOf (exchange p "GET / HTTP/1.1\r\nHost: [::1]:80\r\nConnection: close\r\n\r\n"))
+         "HTTP/1.1 200"
+         "an address and a port"
+     in
+     let h =
+       assertEq
+         (statusOf (exchange p "GET / HTTP/1.0\r\n\r\n"))
+         "HTTP/1.1 200"
+         "HTTP/1.0 needs none"
+     in
+     let nul =
+       exchange p "GET / HTTP/1.1\r\nHost: x\r\nX-A: a${S.fromBytes #[toUInt8 0]}b\r\n\r\n"
+     in assertTrue (S.contains "NUL" nul) "a NUL is said to be one"))
+
+@test fun aTargetMayBeAWholeUrl () =
+  withServer small echo (\p ->
+    (let a =
+       assertTrue
+         (S.endsWith
+            "GET /abs q=1 "
+            (exchange p "GET http://x/abs?q=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+         "absolute"
+     in
+     let b =
+       assertTrue
+         (S.endsWith
+            "GET / q=2 "
+            (exchange p "GET HTTP://x?q=2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+         "no path"
+     in
+     let c =
+       assertEq
+         (statusOf (exchange p "GET /f#frag HTTP/1.1\r\nHost: x\r\n\r\n"))
+         "HTTP/1.1 400"
+         "a fragment"
+     in
+     let g =
+       assertEq
+         (statusOf (exchange p "GET http://u:pw@x/ HTTP/1.1\r\nHost: x\r\n\r\n"))
+         "HTTP/1.1 400"
+         "a user"
+     in
+     let d =
+       assertTrue
+         (S.endsWith
+            "GET /e  "
+            (exchange p "\r\nGET /e HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+         "an empty line first"
+     in
+     let e = assertEq (statusOf (exchange p "GET\r\nHost: x\r\n\r\n")) "HTTP/1.1 400" "one word" in
+     let f =
+       assertEq
+         (statusOf (exchange p "GET ftp://x/ HTTP/1.1\r\nHost: x\r\n\r\n"))
+         "HTTP/1.1 400"
+         "ftp"
+     in assertEq
+          (statusOf (exchange p "GET / HTTP/2.0\r\nHost: x\r\n\r\n"))
+          "HTTP/1.1 505"
+          "a version"))
+
+-- --- responses ---------------------------------------------------------------
+
+@test fun aHeaderWithALineBreakIsNeverSent () =
+  let evil (r : Request) =
+    text 200 "fine" |> withHeader "X-Name" (M.unwrapOr "" (queryParam "name" r))
+  in withServer small evil (\p ->
+       (let answer =
+          exchange
+            p
+            "GET /?name=a%0D%0ASet-Cookie:%20evil=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        in
+        let a = assertEq (statusOf answer) "HTTP/1.1 500" "refused" in
+        let b = assertFalse (S.contains "evil" answer) "not sent" in
+        assertFalse (S.contains "fine" answer) "nor the body"))
+
+@test fun headSendsTheRealLengthAndNoBody () =
+  let liar (r : Request) = text 200 "twelve bytes" |> withHeader "Content-Length" "1" in
+  let app = router [get "/" liar] in
+  withServer small app (\p ->
+    (let answer = exchange p "HEAD / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" in
+     let a = assertEq (statusOf answer) "HTTP/1.1 200" "200" in
+     let b = assertTrue (S.contains "Content-Length: 12\r\n" answer) answer in
+     let c = assertFalse (S.contains "Content-Length: 1\r\n" answer) "not the handler's" in
+     assertTrue (S.endsWith "\r\n\r\n" answer) "nothing after the head"))
+
+@test fun theServersFramingHeadersWin () =
+  let liar (r : Request) = text 200 "abc" |> withHeader "Content-Length" "1" in
+  withServer small liar (\p ->
+    (let answer = exchange p "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" in
+     let a = assertTrue (S.contains "Content-Length: 3\r\n" answer) "the real length" in
+     assertFalse (S.contains "Content-Length: 1\r\n" answer) "not the handler's"))
+
+@test fun aDateIsAnHttpDate () =
+  assertEq (httpDate 784111777000) "Sun, 06 Nov 1994 08:49:37 GMT" "RFC 9110's example"
+
+@test fun aConnectionIsKeptForTheNextRequest () =
+  withServer small echo (\p ->
+    (let answer =
+       exchange
+         p
+         "GET /one HTTP/1.1\r\nHost: x\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+     in
+     let a = assertTrue (S.contains "GET /one " answer) "the first" in
+     let b = assertTrue (S.contains "GET /two " answer) "the second" in
+     assertTrue (S.contains "Connection: keep-alive" answer) "kept"))
+
+@test fun pipelinedRequestsAreEachAnswered () =
+  withServer small echo (\p ->
+    (let answer =
+       exchange
+         p
+         "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabcPOST /b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nde\r\n0\r\n\r\nGET /c HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+     in
+     let a = assertTrue (S.contains "POST /a  abc" answer) "a length" in
+     let b = assertTrue (S.contains "POST /b  de" answer) "chunked" in
+     assertTrue (S.endsWith "GET /c  " answer) "and the last"))
+
+fun counting (r : Request) : Response ! Eff =
+  (let left = Thread.newChannel () in
+   let u = Thread.send left 3 in
+   stream 200 "text/plain" (\() ->
+     (let n = Thread.receive left in
+      if n == 0 then None
+      else (let v = Thread.send left (n - 1) in Just (S.toBytes "${show n} ")))))
+
+@test fun aStreamIsSentInChunks () =
+  withServer small counting (\p ->
+    (let a = assertEq (M.map Http.bodyText (okOf (get p "/"))) (Just "3 2 1 ") "joined" in
+     let raw = exchange p "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" in
+     let b = assertTrue (S.contains "Transfer-Encoding: chunked" raw) "chunked" in
+     let head = exchange p "HEAD / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" in
+     let c = assertEq (statusOf head) "HTTP/1.1 200" "HEAD of a stream" in
+     let d =
+       assertTrue (S.endsWith "\r\n\r\n" head and not (S.contains "3 2 1" head)) "HEAD: ${head}"
+     in
+     let old = exchange p "GET / HTTP/1.0\r\n\r\n" in
+     let e = assertFalse (S.contains "Transfer-Encoding" old) "no chunks for HTTP/1.0" in
+     assertTrue (S.endsWith "\r\n\r\n3 2 1 " old) "HTTP/1.0: ${old}"))
+
+@test fun aClientThatAsksToContinueIsTold () =
+  withServer small echo (\p ->
+    (let answer =
+       exchange
+         p
+         "POST /c HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+     in
+     let a = assertTrue (S.startsWith "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200" answer) answer in
+     let b = assertTrue (S.endsWith "POST /c  hi" answer) "the body" in
+     let old =
+       exchange p "POST /c HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi"
+     in assertTrue (S.startsWith "HTTP/1.1 200" old) "not HTTP/1.0"))
+
+-- --- failures ----------------------------------------------------------------
+
+fun boom (r : Request) : Response = text 200 (show (100 / M.unwrapOr 0 (S.toInt (S.drop r.path 1))))
+
+@test fun aFailingHandlerIsA500AndTheServerGoesOn () =
+  withServer small (isolate boom) (\p ->
+    (let a = assertEq (statusCode (get p "/0")) (Just 500) "failed" in
+     let b = assertEq (M.map Http.bodyText (okOf (get p "/4"))) (Just "25") "the next" in
+     let c = assertEq (statusCode (get p "/0")) (Just 500) "again" in
+     assertEq (M.map Http.bodyText (okOf (get p "/5"))) (Just "20") "and the next"))
+
+@test fun aFailingHandlerNotIsolatedEndsOnlyItsConnection () =
+  withServer small boom (\p ->
+    (let a = assertEq (exchange p "GET /0 HTTP/1.1\r\nHost: x\r\n\r\n") "" "no answer" in
+     assertEq (M.map Http.bodyText (okOf (get p "/4"))) (Just "25") "the next is answered"))
+
+fun raising (r : Request) : Response ! { Exn String | e } = raise "the database is down"
+
+-- On Silo a raise answered by `recover` under `logRequests` or `timing`
+-- brings the process down after the 500 is sent: a bug in Silo, not here.
+-- Until the runtime is fixed, CI's Silo run turns on `silo_h1_known`, and
+-- this test does nothing there; a step of its own, allowed to fail, runs it
+-- on Silo without the flag. (Neither `@cfg` on a `@test` -- the runner still
+-- lists it -- nor `backend = "silo"` -- not set for `meadow test --runtime
+-- silo` -- can say this yet, so it is said in the test's body.)
+@cfg(silo_h1_known)
+def siloH1Known : Bool = True
+
+@cfg(not(silo_h1_known))
+def siloH1Known : Bool = False
+
+@test fun aRaiseUnderRecoverAndLoggingLeavesTheServerServing () =
+  if siloH1Known then () else raiseThenServe ()
+
+fun raiseThenServe () : () ! Eff =
+  let logged = router [get "/x" raising, get "/ok" echo] |> recover |> logRequests in
+  let timed = router [get "/x" raising, get "/ok" echo] |> recover |> timing in
+  let a =
+    withServer small logged (\p ->
+      (let first = assertEq (statusCode (get p "/x")) (Just 500) "the raise" in
+       assertEq (statusCode (get p "/ok")) (Just 200) "the next, after logRequests"))
+  in withServer small timed (\p ->
+       (let first = assertEq (statusCode (get p "/x")) (Just 500) "the raise" in
+        assertEq (statusCode (get p "/ok")) (Just 200) "the next, after timing"))
+
+-- --- large and slow ----------------------------------------------------------
+
+def roomy : Config = { defaults | maxBody = 200000, maxHead = 1024, timeout = 5000 }
+
+fun sized (r : Request) : Response = text 200 "${r.method} ${r.path} ${show (bytesLength r.body)}"
+
+@test fun aBodyOfManyReadsIsWhole () =
+  withServer roomy sized (\p ->
+    (let big = S.repeat "0123456789" 15000 in
+     match Http.request "POST" "http://127.0.0.1:${show p}/big" [] (S.toBytes big) with
+     | Err why -> assertEq why "" "the request"
+     | Ok resp -> assertEq (Http.bodyText resp) "POST /big 150000" "every byte"))
+
+@test fun aBodyOfManySmallChunksIsReadInTime () =
+  withServer roomy sized (\p ->
+    (let raw =
+       "POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n${S.repeat "1\r\nx\r\n" 30000}0\r\n\r\n"
+     in assertTrue (S.endsWith "POST /c 30000" (exchange p raw)) "thirty thousand chunks"))
+
+fun hostOf (r : Request) : Response = text 200 (M.unwrapOr "none" (header "Host" r))
+
+@test fun aWholeUrlsAuthorityIsTheHost () =
+  withServer small hostOf (\p ->
+    (let a =
+       assertTrue
+         (S.endsWith
+            "\r\n\r\nreal.example:8080"
+            (exchange
+               p
+               "GET http://real.example:8080/a HTTP/1.1\r\nHost: other\r\nConnection: close\r\n\r\n"))
+         "the target's"
+     in assertTrue
+          (S.endsWith "\r\n\r\nold.example" (exchange p "GET http://old.example/ HTTP/1.0\r\n\r\n"))
+          "added for HTTP/1.0"))
+
+@test fun aHostIsAHostAndAPort () =
+  withServer small echo (\p ->
+    (let withHost (h : String) =
+       statusOf (exchange p "GET / HTTP/1.1\r\nHost: ${h}\r\nConnection: close\r\n\r\n")
+     in
+     let taken =
+       filter (\h -> withHost h != "HTTP/1.1 200") [
+         "x", "x:0", "x:65535", "[::1]", "[::1]:443", "1.2.3.4:80", ""
+       ]
+     in
+     let a = assertEq taken [] "each taken" in
+     let refused =
+       filter (\h -> withHost h != "HTTP/1.1 400") [
+         "x:65536", "x:", "x:-1", "x:8a", "[::1", "[zz::1]", "[::1]x", "a:1:2", "a b"
+       ]
+     in
+     let b = assertEq refused [] "each refused" in
+     assertEq
+       (statusOf (exchange p "GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n"))
+       "HTTP/1.1 400"
+       "two, from HTTP/1.0 too"))
+
+-- An endless stream to an HTTP/1.0 client: written as it comes, with no
+-- length and no buffer, and stopped when the client goes.
+@test fun anEndlessStreamToHttp10IsWrittenAsItComesAndStops () =
+  let made = newTVarIO 0 in
+  let chunk = S.toBytes (S.repeat "0123456789abcdef" 4096) in
+  let endless (r : Request) =
+    stream 200 "text/plain" (\() ->
+      (let u = atomically (\() -> writeTVar made (readTVar made + 1)) in Just chunk))
+  in withServer { small | deadline = 0 } endless (\p ->
+       match Net.connect "127.0.0.1" p with
+       | Err why -> assertEq why "" "connect"
+       | Ok c ->
+           (let w = Net.writeText c "GET / HTTP/1.0\r\n\r\n" in
+            let first =
+              (match Net.read c 65536 with
+               | Ok b -> S.fromBytes b
+               | Err _ -> "")
+            in
+            let got = countUpTo c 0 4194304 in
+            let x = Net.close c in
+            let y = Time.sleep 700 in
+            let before = readTVarIO made in
+            let z = Time.sleep 700 in
+            let later = readTVarIO made in
+            let a = assertTrue (S.contains "Connection: close\r\n" first) "closes" in
+            let b =
+              assertFalse
+                (S.contains "Content-Length" first or S.contains "Transfer-Encoding" first)
+                "no length"
+            in
+            let d = assertTrue (got >= 4194304) "read as it came: ${show got}" in
+            let e = assertEq later before "stopped when the client went" in
+            assertTrue (before < 1024) "never far ahead of the client: ${show before} chunks"))
+
+@test fun closingTheListenerAtTheLimitStopsTheServer () =
+  match Net.listen "127.0.0.1" 0 with
+  | Err why -> assertEq why "" "listen"
+  | Ok l ->
+      (let p = (match Net.port l with | Ok n -> n | Err _ -> 0) in
+       let t =
+         Thread.spawn (\() -> Log.silenced (\() -> serveOn { small | maxConnections = 1 } l echo))
+       in match Net.connect "127.0.0.1" p with
+          | Err why -> assertEq why "" "connect"
+          | Ok held ->
+              (let w = Net.writeText held "GET / HTTP/1.1\r\nHost: x\r\n" in
+               let z = Time.sleep 200 in
+               let x = Net.closeListener l in
+               let ended = Thread.timeout 3000 (\() -> Thread.await t) in
+               let y = Net.close held in
+               assertEq ended (Just ()) "serveOn returned"))
+
+@test fun anIsolatedHandlerEndsWithItsRequest () =
+  let finished = newTVarIO False in
+  let slow (r : Request) =
+    (let u = Time.sleep 1500 in
+     let v = atomically (\() -> writeTVar finished True) in
+     text 200 "late")
+  in withServer { small | deadline = 300 } (isolate slow) (\p ->
+       (let answer = exchange p "GET / HTTP/1.1\r\nHost: x\r\n\r\n" in
+        let z = Time.sleep 2000 in
+        let a = assertEq answer "" "cut off at the deadline" in
+        assertEq (readTVarIO finished) False "and its handler with it"))
+
+@test fun aConnectionCancelledAtItsDeadlineGivesItsPlaceBack () =
+  withServer { small | deadline = 300, maxConnections = 1 } echo (\p ->
+    (let stalled = exchange p "GET / HTTP/1.1\r\nHost: x\r\n" in
+     let next = exchange p "GET /next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" in
+     let a = assertEq stalled "" "the first, cut off" in
+     assertTrue (S.endsWith "GET /next  " next) "the next, answered"))

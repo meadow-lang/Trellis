@@ -1,0 +1,129 @@
+-- Trellis.Static: files from a directory.
+--
+--   get "/assets/*" (serveDir "public")
+--
+-- `serveDir root` answers with the file the route's `*` capture names, under
+-- `root`, said to be the type its extension says. A name that could reach
+-- outside `root`, or anything hidden, is not looked for, and is answered `404`
+-- as a file that is not there is:
+--
+-- - a `..` or `.` segment, after escapes are decoded (so `%2e%2e` is one too),
+--   or any segment beginning with a dot (`.env`, `.git`);
+-- - an absolute path, a backslash, a colon (`C:`, or an NTFS stream,
+--   `a:stream`), a NUL or any other control character;
+-- - a `~` anywhere, so that a Windows short name (`ENV~1` for `.env`) cannot
+--   reach a hidden file by another name;
+-- - a segment ending in a dot or a space, which Windows drops (`index.html.`
+--   is `index.html` there), and a Windows device name (`CON`, `NUL`, `COM1`,
+--   `aux.txt`, ...).
+--
+-- What is let through is matched by the file system as it matches names: on
+-- Windows and macOS, by default, without regard to case, so `INDEX.HTML` is
+-- `index.html` there. Nothing hidden is reached that way, but two URLs may
+-- name one file.
+--
+-- A directory answers with its `index.html`. The check is on the name alone:
+-- a symbolic link inside `root` that points outside it is followed, so
+-- `root` should not hold one.
+--
+-- A file is read whole and sent as one body: `Std.Fs` has no way to read part
+-- of one. Serve large files from something made for it.
+
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Path as Path
+use Std.Maybe as M
+use Trellis.Request (Request, param)
+use Trellis.Response (Response, text, bytes)
+
+-- Each file under `root` by the route's `*` capture.
+@pub fun serveDir (root : String) : Request -> Response ! { Fs | e } =
+  \(req : Request) ->
+    match safeParts (M.unwrapOr "" (param "*" req)) with
+    | None -> notFound ()
+    | Just parts -> serveFile (Path.joinAll (V.pushFront parts root))
+
+-- The file at `path`, or the `index.html` in it if it is a directory.
+@pub fun serveFile (path : String) : Response ! { Fs | e } =
+  if isDir path then fileAt (Path.join path "index.html") else fileAt path
+
+fun fileAt (path : String) : Response ! { Fs | e } =
+  if not (isFile path) then notFound ()
+  else
+    (match readBytes path with
+     | Ok b -> bytes 200 (contentType path) b
+     | Err _ -> notFound ())
+
+fun notFound () : Response = text 404 "not found\n"
+
+-- The segments of `rel`, if it is a name inside a directory and nothing
+-- hidden: see above for what is refused. An empty segment, as `a//b` has, is
+-- skipped.
+@pub fun safeParts (rel : String) : Maybe [String] =
+  if S.startsWith "/" rel or not (V.all safeByte (V.fromArray (S.toBytes rel))) then None
+  else
+    (let parts = V.filter (\p -> not (S.isEmpty p)) (S.split "/" rel) in
+     if V.any unsafePart parts then None else Just parts)
+
+fun unsafePart (p : String) : Bool =
+  S.startsWith "." p
+    or S.contains "~" p
+    or S.endsWith "." p
+    or S.endsWith " " p
+    or V.elem (deviceBase p) devices
+
+-- What Windows takes a name for when it looks for a device: what comes
+-- before the first dot, without the spaces and dots after it, in small
+-- letters. `con .txt` is `con`.
+fun deviceBase (p : String) : String = S.toLower (trimEnd (V.getOr "" (S.split "." p) 0))
+
+fun trimEnd (s : String) : String =
+  if S.endsWith " " s or S.endsWith "." s then trimEnd (S.take s (S.byteLength s - 1)) else s
+
+-- The names Windows keeps for devices, whatever their extension.
+def devices : [String] =
+  V.concat [
+    ["con", "prn", "aux", "nul", "conin$", "conout$"],
+    V.map (\n -> "com${show n}") (V.range 0 10),
+    V.map (\n -> "lpt${show n}") (V.range 0 10),
+    ["com¹", "com²", "com³", "lpt¹", "lpt²", "lpt³"]
+  ]
+
+-- Not a control character, a backslash or a colon.
+fun safeByte (b : UInt8) : Bool =
+  let n = toInt b in
+  n >= 32 and n != 127 and n != 92 and n != 58
+
+-- The media type a file's extension says it is; `application/octet-stream`
+-- for one it does not.
+@pub fun contentType (path : String) : String =
+  match S.toLower (Path.extension path) with
+  | "html" -> "text/html; charset=utf-8"
+  | "htm" -> "text/html; charset=utf-8"
+  | "css" -> "text/css; charset=utf-8"
+  | "js" -> "text/javascript; charset=utf-8"
+  | "mjs" -> "text/javascript; charset=utf-8"
+  | "json" -> "application/json"
+  | "map" -> "application/json"
+  | "txt" -> "text/plain; charset=utf-8"
+  | "md" -> "text/markdown; charset=utf-8"
+  | "csv" -> "text/csv; charset=utf-8"
+  | "xml" -> "application/xml"
+  | "svg" -> "image/svg+xml"
+  | "png" -> "image/png"
+  | "jpg" -> "image/jpeg"
+  | "jpeg" -> "image/jpeg"
+  | "gif" -> "image/gif"
+  | "webp" -> "image/webp"
+  | "avif" -> "image/avif"
+  | "ico" -> "image/x-icon"
+  | "pdf" -> "application/pdf"
+  | "wasm" -> "application/wasm"
+  | "woff" -> "font/woff"
+  | "woff2" -> "font/woff2"
+  | "ttf" -> "font/ttf"
+  | "otf" -> "font/otf"
+  | "mp3" -> "audio/mpeg"
+  | "mp4" -> "video/mp4"
+  | "webm" -> "video/webm"
+  | _ -> "application/octet-stream"

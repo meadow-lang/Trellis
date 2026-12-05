@@ -1,0 +1,130 @@
+-- Reading a request: the query, headers, cookies, forms and JSON.
+
+use Std.Test (assertEq, assertTrue)
+use Std.Json as J
+use Std.String as S
+use Trellis.Request
+
+@test fun theQueryIsDecoded () =
+  let r = request "GET" "/search?q=a+b%21&tag=x&tag=y&empty=" in
+  let a = assertEq r.path "/search" "the path" in
+  let b = assertEq (queryParam "q" r) (Just "a b!") "decoded" in
+  let c = assertEq (queryAll "tag" r) ["x", "y"] "every value" in
+  let d = assertEq (queryParam "empty" r) (Just "") "empty" in
+  assertEq (queryParam "nope" r) None "missing"
+
+@test fun aHeaderIsFoundWhateverItsCase () =
+  let r = request "GET" "/" |> withRequestHeader "X-Thing" "1" in
+  let a = assertEq (header "x-thing" r) (Just "1") "small letters" in
+  assertEq (header "X-THING" r) (Just "1") "capitals"
+
+@test fun cookiesAreReadFromEveryCookieHeader () =
+  let r =
+    request "GET" "/"
+      |> withRequestHeader "Cookie" "a=1; b=\"quoted\"; c=%3B%20x"
+      |> withRequestHeader "cookie" "d=4"
+  in
+  let a = assertEq (cookie "a" r) (Just "1") "plain" in
+  let b = assertEq (cookie "b" r) (Just "quoted") "quoted" in
+  let c = assertEq (cookie "c" r) (Just "; x") "decoded" in
+  let d = assertEq (cookie "d" r) (Just "4") "a second header" in
+  assertEq (cookie "e" r) None "missing"
+
+@test fun aFormIsReadOnlyWhenItSaysItIsOne () =
+  let body = "name=Ada+Lovelace&lang=meadow%21" in
+  let r =
+    request "POST" "/"
+      |> withRequestHeader "Content-Type" "application/x-www-form-urlencoded; charset=utf-8"
+      |> withBody body
+  in
+  let a = assertEq (formField "name" r) (Just "Ada Lovelace") "a field" in
+  let b = assertEq (form r) (Ok [("name", "Ada Lovelace"), ("lang", "meadow!")]) "every field" in
+  let other =
+    request "POST" "/" |> withRequestHeader "Content-Type" "text/plain" |> withBody body
+  in assertTrue (isErr (form other)) "said to be text"
+
+@test fun aJsonBodyIsParsedWithClearErrors () =
+  let json = request "POST" "/" |> withRequestHeader "Content-Type" "application/json" in
+  let a =
+    assertEq (jsonBody (withBody "{\"n\": 1}" json)) (Ok (J.jObject [("n", J.jInt 1)])) "an object"
+  in
+  let b =
+    assertEq
+      (jsonBody (request "POST" "/" |> withBody "{}"))
+      (Err "expected JSON (Content-Type: application/json), not `nothing`")
+      "no Content-Type"
+  in
+  let c = assertEq (jsonBody json) (Err "expected JSON, but the body is empty") "empty" in
+  let d =
+    assertTrue (errStarts "the body is not JSON: " (jsonBody (withBody "{\"n\":" json))) "cut short"
+  in
+  let e =
+    assertTrue
+      (isOk
+         (jsonBody
+            (request "POST" "/"
+               |> withRequestHeader "Content-Type" "application/problem+json"
+               |> withBody "[]")))
+      "+json"
+  in assertEq
+       (contentType
+          (withRequestHeader "Content-Type" "Application/JSON; charset=utf-8" (request "POST" "/")))
+       "application/json"
+       "the media type, in small letters"
+
+@test fun aCaptureCanBeReadAsANumber () =
+  let r = { request "GET" "/" | params = [("id", "42"), ("name", "x")] } in
+  let a = assertEq (param "name" r) (Just "x") "a capture" in
+  let b = assertEq (paramInt "id" r) (Just 42) "a number" in
+  assertEq (paramInt "name" r) None "not a number"
+
+fun isErr (r : Result a b) : Bool = match r with | Err _ -> True | Ok _ -> False
+
+fun isOk (r : Result a b) : Bool = match r with | Ok _ -> True | Err _ -> False
+
+fun errStarts (prefix : String) (r : Result String b) : Bool =
+  match r with
+  | Err why -> S.startsWith prefix why
+  | Ok _ -> False
+
+@test fun aCookiesNameIsNotDecoded () =
+  let r = request "GET" "/" |> withRequestHeader "Cookie" "%73=attacker; s=real; __Host-%69d=x" in
+  let a = assertEq (cookie "s" r) (Just "real") "the real one" in
+  let b = assertEq (cookie "%73" r) (Just "attacker") "the other, by its own name" in
+  assertEq (cookie "__Host-id" r) None "no __Host- cookie by an escape"
+
+@test fun aCaptureNumberThatWouldOverflowIsNone () =
+  let r =
+    { request "GET" "/" | params = [("a", "99999999999999999999"), ("b", "007"), ("c", "-0")] }
+  in assertEq (map (\n -> paramInt n r) ["a", "b", "c"]) [None, None, None] "none"
+
+fun jsonOf (body : String) : Request =
+  request "POST" "/" |> withRequestHeader "Content-Type" "application/json" |> withBody body
+
+@test fun jsonNestedTooDeepIsRefusedBeforeItIsParsed () =
+  let deep = S.repeat "[" 600000 in
+  let a =
+    assertEq
+      (jsonBody (jsonOf deep))
+      (Err "the JSON is nested more than 512 deep")
+      "a scan, not a parse"
+  in
+  let b =
+    assertTrue (isOk (jsonBody (jsonOf "${S.repeat "[" 512}${S.repeat "]" 512}"))) "512 deep"
+  in
+  let c =
+    assertTrue (isErr (jsonBody (jsonOf "${S.repeat "[" 513}${S.repeat "]" 513}"))) "513 deep"
+  in
+  let d =
+    assertTrue
+      (isOk (jsonBody (jsonOf "[\"${S.repeat "[{" 1000}\\\"\"]")))
+      "brackets in a string do not count"
+  in
+  let e = assertTrue (isErr (jsonBodyWithin 2 (jsonOf "[[[1]]]"))) "a depth of one's own" in
+  assertTrue (isOk (jsonBodyWithin 3 (jsonOf "[[{}]]"))) "within it"
+
+@test fun paramIntReadsTheCaptureAsSent () =
+  let r = { request "GET" "/" | params = [("id", "1")], rawParams = [("id", "%31")] } in
+  let a = assertEq (paramInt "id" r) None "an escape is not a digit" in
+  let b = assertEq (param "id" r) (Just "1") "though the capture is decoded" in
+  assertEq (paramInt "id" { r | rawParams = [] }) (Just 1) "params alone, for a test"

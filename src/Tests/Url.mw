@@ -2,7 +2,7 @@
 
 use Std.Test (assertEq)
 use Std.String as S
-use Trellis.Url (decodeSegment, decodeQuery, encode, pairs, segments)
+use Trellis.Url (decodeSegment, decodeQuery, encode, pairs, segments, wholeNumber)
 
 @test fun escapesAreDecodedAndAPlusIsASpaceOnlyInAQuery () =
   let a = assertEq (decodeSegment "a%20b+c") "a b+c" "a segment keeps its +" in
@@ -34,3 +34,16 @@ use Trellis.Url (decodeSegment, decodeQuery, encode, pairs, segments)
   let s = S.repeat "%41+" 200000 in
   let a = assertEq (S.byteLength (decodeQuery s)) 400000 "decoded" in
   assertEq (S.byteLength (encode (S.repeat " " 200000))) 600000 "encoded"
+
+@test fun aWholeNumberIsWrittenOneWay () =
+  let a =
+    assertEq
+      (map wholeNumber ["0", "42", "-7", "999999999999999999"])
+      [Just 0, Just 42, Just (0 - 7), Just 999999999999999999]
+      "taken"
+  in assertEq
+       (filter (\s -> wholeNumber s != None) [
+          "", "-", "-0", "007", "+1", " 1", "1 ", "1e3", "9999999999999999999", "%31"
+        ])
+       []
+       "refused"

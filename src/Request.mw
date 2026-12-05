@@ -63,9 +63,13 @@ use Trellis.Url as Url
 -- captures `*`.
 @pub fun param (name : String) (r : Request) : Maybe String = Url.lookup name r.params
 
--- The capture called `name`, if it is a whole number.
+-- The capture called `name`, if it is a whole number written the one way
+-- `Trellis.Url.wholeNumber` takes: no sign but `-`, no leading zeros, and no
+-- more than eighteen digits, so it fits an `Int`.
 @pub fun paramInt (name : String) (r : Request) : Maybe Int =
-  match param name r with | Just v -> S.toInt v | None -> None
+  match param name r with
+  | Just v -> Url.wholeNumber v
+  | None -> None
 
 -- --- the query string --------------------------------------------------------
 
@@ -93,7 +97,10 @@ use Trellis.Url as Url
 
 -- --- cookies -----------------------------------------------------------------
 
--- Every cookie the request carries, as `name=value` pairs, decoded.
+-- Every cookie the request carries, as `name=value` pairs, the values
+-- decoded. A name is taken as it was sent, never decoded: `%73=x` is not a
+-- cookie called `s`, and so cannot stand in for one, nor for a `__Host-`
+-- cookie a browser guards.
 @pub fun cookies (r : Request) : [(String, String)] =
   V.concatMap
     (\h ->
@@ -104,10 +111,7 @@ use Trellis.Url as Url
             (let p = S.trim part in
              match S.indexOf "=" p with
              | Just i ->
-                 [(
-                   Url.decodeSegment (S.trim (S.take p i)),
-                   Url.decodeSegment (unquote (S.trim (S.drop p (i + 1))))
-                 )]
+                 [(S.trim (S.take p i), Url.decodeSegment (unquote (S.trim (S.drop p (i + 1)))))]
              | None -> []))
           (S.split ";" (snd h)))
     r.headers
@@ -141,16 +145,43 @@ fun unquote (v : String) : String =
   | Err _ -> None
 
 -- The body as JSON. `Err` says why not, in words a client can be shown: the
--- body is said to be something else, it is empty, or where it stops being
--- JSON. A type ending `+json` is JSON too.
-@pub fun jsonBody (r : Request) : Result String Json =
+-- body is said to be something else, it is empty, it is nested deeper than
+-- `jsonDepth` arrays and objects, or where it stops being JSON. A type ending
+-- `+json` is JSON too.
+@pub fun jsonBody (r : Request) : Result String Json = jsonBodyWithin jsonDepth r
+
+-- How deep `jsonBody` lets arrays and objects nest.
+@pub def jsonDepth : Int = 512
+
+-- `jsonBody`, letting arrays and objects nest `most` deep. The depth is found
+-- by a scan of the bytes before anything is parsed, so a body of a million
+-- `[` costs a scan, and is refused.
+@pub fun jsonBodyWithin (most : Int) (r : Request) : Result String Json =
   let t = contentType r in
   if t != "application/json" and not (S.endsWith "+json" t) then
     Err "expected JSON (Content-Type: application/json), not `${shown t}`"
   else if bytesLength r.body == 0 then Err "expected JSON, but the body is empty"
+  else if nesting r.body 0 0 0 False most > most then
+    Err "the JSON is nested more than ${show most} deep"
   else
     (match J.parse (bodyText r) with
      | Ok v -> Ok v
      | Err why -> Err "the body is not JSON: ${why}")
+
+-- The deepest `b` nests arrays and objects, outside strings, from `i`, or
+-- something over `most` as soon as it is known to be.
+fun nesting (b : #[UInt8]) (i : Int) (depth : Int) (deepest : Int) (inString : Bool) (most : Int)
+    : Int =
+  if i >= bytesLength b or deepest > most then deepest
+  else
+    (let c = arrayGet b i in
+     if inString then
+       (if c == 92 then nesting b (i + 2) depth deepest True most
+        else nesting b (i + 1) depth deepest (c != 34) most)
+     else if c == 34 then nesting b (i + 1) depth deepest True most
+     else if c == 91 or c == 123 then
+       nesting b (i + 1) (depth + 1) (max deepest (depth + 1)) False most
+     else if c == 93 or c == 125 then nesting b (i + 1) (depth - 1) deepest False most
+     else nesting b (i + 1) depth deepest False most)
 
 fun shown (t : String) : String = if S.isEmpty t then "nothing" else t

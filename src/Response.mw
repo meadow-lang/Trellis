@@ -198,10 +198,12 @@ fun tokenByte (n : Int) : Bool =
     (\b -> (let n = toInt b in n == 9 or (n >= 32 and n != 127)))
     (V.fromArray (S.toBytes value))
 
--- `r`, if it can be sent as it is: its status three digits, and every header
+-- `r`, if it can be sent as it is: its status from 200 to 999 (a 1xx is the
+-- server's to send, not a handler's), and every header
 -- a token and a value with no control characters. Otherwise why not.
 @pub fun checkResponse (r : Response) : Result String Response =
-  if r.status < 100 or r.status > 999 then Err "the status ${show r.status} is not three digits"
+  if r.status < 200 or r.status > 999 then
+    Err "the status ${show r.status} is not one a handler may answer: 200 to 999"
   else
     (match V.find (\h -> not (validName (fst h)) or not (validValue (snd h))) r.headers with
      | Just (name, _) ->

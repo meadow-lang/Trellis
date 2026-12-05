@@ -32,5 +32,7 @@ use Trellis.Request (Request)
 @pub fun halting (h : Request -> Response ! { Halt | e }) : Request -> Response ! e =
   \(req : Request) -> handle h req with { halt r k -> r }
 
--- The result of an operation that is never resumed, at any type.
-fun never (u : ()) : a = arrayGet #[] 0
+-- The result of an operation that is never resumed, at any type: it is never
+-- called, as `halt` never returns; were it, it would loop rather than read
+-- out of bounds.
+fun never (u : ()) : a = never u

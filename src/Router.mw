@@ -11,8 +11,11 @@
 -- A pattern is `/`-separated segments, each one of:
 --
 -- - a word, which the segment has to be, after its escapes are decoded;
--- - `:name`, which captures any one segment as `name`, decoded;
--- - `:name:int`, which captures a segment only if it is a whole number;
+-- - `:name`, which captures any one segment as `name`, decoded, but not an
+--   empty one;
+-- - `:name:int`, which captures a segment only if it is a whole number
+--   written the one way `Trellis.Url.wholeNumber` takes -- no `+`, no
+--   leading zeros, no `-0`, no escapes, at most eighteen digits;
 -- - `*`, last, which captures the rest of the path -- none of it, one
 --   segment or many -- as `*`; `*name` captures it as `name`.
 --
@@ -22,7 +25,9 @@
 -- answers. Where a pattern fits but no method does, the answer is
 -- `405 Method Not Allowed`, with an `Allow` header naming the methods that
 -- would have; where no pattern fits, `404 Not Found`. A `GET` route answers
--- `HEAD` too, with the headers it would have sent and no body.
+-- `HEAD` too: its handler is called as for `GET` (and sees `HEAD` as the
+-- method), and the server sends what it answers without the body, but with
+-- the body's length.
 --
 -- A route's handler may `stop` (`Trellis.Halt`): the router handles `Halt`
 -- around each.
@@ -30,9 +35,10 @@
 use Std.String as S
 use Std.Collections.Vector as V
 use Std.Sort (sort)
+use Std.Maybe as M
 use Trellis.Url as Url
 use Trellis.Request (Request)
-use Trellis.Response (Response, Body, text, setHeader, responseHeader)
+use Trellis.Response (Response, text, setHeader)
 use Trellis.Halt (Halt, halting)
 
 -- What a route made of a request: it did not fit, its path fitted but not its
@@ -82,18 +88,14 @@ fun fit
            (let seg = Url.decodeSegment (V.getOr "" segs j) in
             match piece with
             | Word w -> if w == seg then fit pieces segs (i + 1) (j + 1) got prefix else None
-            | Capture name -> fit pieces segs (i + 1) (j + 1) (V.pushBack got (name, seg)) prefix
+            | Capture name ->
+                if S.isEmpty seg then None
+                else fit pieces segs (i + 1) (j + 1) (V.pushBack got (name, seg)) prefix
             | IntCapture name ->
-                if wholeNumber seg then
+                if M.isSome (Url.wholeNumber (V.getOr "" segs j)) then
                   fit pieces segs (i + 1) (j + 1) (V.pushBack got (name, seg)) prefix
                 else None
             | Rest _ -> None))
-
-fun wholeNumber (s : String) : Bool =
-  let t = if S.startsWith "-" s then S.drop s 1 else s in
-  not (S.isEmpty t)
-    and S.byteLength t <= 18
-    and V.all (\b -> S.isDigitByte b) (V.fromArray (S.toBytes t))
 
 -- --- routes ------------------------------------------------------------------
 
@@ -110,22 +112,9 @@ fun wholeNumber (s : String) : Bool =
     | Just (got, _) ->
         if req.method == method then Answered (halting h { req | params = V.append req.params got })
         else if method == "GET" and req.method == "HEAD" then
-          Answered (headOf (halting h { req | params = V.append req.params got }))
+          Answered (halting h { req | params = V.append req.params got })
         else if method == "GET" then Refused ["GET", "HEAD"]
         else Refused [method]
-
--- A response to `HEAD`: the headers `GET` would have sent, its length among
--- them, and no body.
-fun headOf (r : Response) : Response =
-  match r.body with
-  | Body.Fixed b ->
-      (let sized =
-         (match responseHeader "Content-Length" r with
-          | Just _ -> r
-          | None -> setHeader "Content-Length" (show (bytesLength b)) r)
-       in { sized | body = Body.Fixed bytesEmpty })
-  -- A stream's length is not known; the server sends none of it to `HEAD`.
-  | Body.Chunked _ -> r
 
 @pub fun get (pattern : String) (h : Request -> Response ! { Halt | e })
     : Request -> [String] -> Outcome ! e =

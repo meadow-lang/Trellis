@@ -15,6 +15,9 @@
 -- from a `TVar`, which every connection's thread shares. A second `TVar`
 -- counts requests, from a middleware written here. `PORT` says where to
 -- listen.
+--
+-- There is no `cors`: the page is served from the same origin as the API,
+-- and no other site's page has any business adding or removing notes.
 
 use Trellis
 use Std.Json as J
@@ -123,7 +126,6 @@ fun app (db : TVar Db) (hits : TVar Int) (public : String) : Request -> Response
     |> withStore db
     |> counting hits
     |> recover
-    |> cors corsDefaults
     |> securityHeaders
     |> timing
     |> logRequests

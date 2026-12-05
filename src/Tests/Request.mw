@@ -86,3 +86,39 @@ fun errStarts (prefix : String) (r : Result String b) : Bool =
   match r with
   | Err why -> S.startsWith prefix why
   | Ok _ -> False
+
+@test fun aCookiesNameIsNotDecoded () =
+  let r = request "GET" "/" |> withRequestHeader "Cookie" "%73=attacker; s=real; __Host-%69d=x" in
+  let a = assertEq (cookie "s" r) (Just "real") "the real one" in
+  let b = assertEq (cookie "%73" r) (Just "attacker") "the other, by its own name" in
+  assertEq (cookie "__Host-id" r) None "no __Host- cookie by an escape"
+
+@test fun aCaptureNumberThatWouldOverflowIsNone () =
+  let r =
+    { request "GET" "/" | params = [("a", "99999999999999999999"), ("b", "007"), ("c", "-0")] }
+  in assertEq (map (\n -> paramInt n r) ["a", "b", "c"]) [None, None, None] "none"
+
+fun jsonOf (body : String) : Request =
+  request "POST" "/" |> withRequestHeader "Content-Type" "application/json" |> withBody body
+
+@test fun jsonNestedTooDeepIsRefusedBeforeItIsParsed () =
+  let deep = S.repeat "[" 600000 in
+  let a =
+    assertEq
+      (jsonBody (jsonOf deep))
+      (Err "the JSON is nested more than 512 deep")
+      "a scan, not a parse"
+  in
+  let b =
+    assertTrue (isOk (jsonBody (jsonOf "${S.repeat "[" 512}${S.repeat "]" 512}"))) "512 deep"
+  in
+  let c =
+    assertTrue (isErr (jsonBody (jsonOf "${S.repeat "[" 513}${S.repeat "]" 513}"))) "513 deep"
+  in
+  let d =
+    assertTrue
+      (isOk (jsonBody (jsonOf "[\"${S.repeat "[{" 1000}\\\"\"]")))
+      "brackets in a string do not count"
+  in
+  let e = assertTrue (isErr (jsonBodyWithin 2 (jsonOf "[[[1]]]"))) "a depth of one's own" in
+  assertTrue (isOk (jsonBodyWithin 3 (jsonOf "[[{}]]"))) "within it"

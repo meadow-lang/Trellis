@@ -34,9 +34,20 @@ fun answer (method : String) (target : String) : (Int, String) =
   let c = assertEq (answer "POST" "/users") (201, "made") "another method" in
   assertEq (answer "GET" "/hello%20world") (200, "spaced GET []") "a word is matched decoded"
 
-@test fun aNumberCaptureTakesOnlyANumber () =
+@test fun aNumberCaptureTakesOnlyANumberWrittenOneWay () =
   let a = assertEq (fst (answer "GET" "/users/abc")) 404 "a word" in
-  assertEq (fst (answer "GET" "/users/-3")) 200 "a negative number"
+  let b = assertEq (fst (answer "GET" "/users/-3")) 200 "a negative number" in
+  let c = assertEq (fst (answer "GET" "/users/0")) 200 "zero" in
+  let refused =
+    filter (\t -> fst (answer "GET" "/users/${t}") != 404) [
+      "007", "-0", "%31", "+1", "1.0", "", "99999999999999999999", "1%00"
+    ]
+  in assertEq refused [] "each one 404"
+
+@test fun aCaptureIsNeverEmpty () =
+  let r = router [get "/a/:x/b" (echo "x")] in
+  let a = assertEq (r (request "GET" "/a//b")).status 404 "an empty segment" in
+  assertEq (r (request "GET" "/a/1/b")).status 200 "a segment"
 
 @test fun aWildcardTakesTheRestDecoded () =
   let a = assertEq (answer "GET" "/files/a/b%2Fc") (200, "file GET [(\"*\", \"a/b/c\")]") "many" in
@@ -69,11 +80,10 @@ fun answer (method : String) (target : String) : (Int, String) =
   let p = app (request "GET" "/users") in
   assertEq (p.status, responseHeader "Allow" p) (405, Just "POST") "only POST"
 
-@test fun headIsGetWithoutABody () =
+-- The server drops the body, and says its length: see `Tests.Server`.
+@test fun headIsAnsweredByTheGetRoute () =
   let h = app (request "HEAD" "/plain") in
-  let a = assertEq h.status 200 "answered" in
-  let b = assertEq (responseText h) "" "no body" in
-  let c = assertEq (responseHeader "Content-Length" h) (Just "12") "GET's length" in
+  let a = assertEq (h.status, responseText h) (200, "twelve bytes") "answered" in
   let p = app (request "HEAD" "/users") in
   assertEq (p.status, responseHeader "Allow" p) (405, Just "POST") "not for a POST route"
 

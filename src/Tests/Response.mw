@@ -95,6 +95,10 @@ use Trellis.Response
     assertFalse (isOk (checkResponse (text 200 "x" |> withHeader "Bad Name" "v"))) "a space"
   in
   let f = assertFalse (isOk (checkResponse (text 200 "x" |> withHeader "" "v"))) "no name" in
-  assertFalse (isOk (checkResponse (status 42))) "a status of two digits"
+  let g = assertFalse (isOk (checkResponse (status 42))) "a status of two digits" in
+  assertEq
+    (filter (\n -> isOk (checkResponse (status n))) [100, 101, 199, 1000])
+    []
+    "1xx is the server's"
 
 fun isOk (r : Result a b) : Bool = match r with | Ok _ -> True | Err _ -> False

@@ -30,6 +30,10 @@ use Trellis.Response (Response, text, status, setHeader, withHeader, responseHea
 -- `h`, with what it raises (`Std.Exn.raise`) answered `500 Internal Server
 -- Error`. What was raised is logged, at the error level, and not sent: a
 -- client learns that something failed, not what.
+--
+-- On Silo, until a bug there is fixed, a raise answered here under
+-- `logRequests` or `timing` brings the process down after the 500 is sent:
+-- leave those two out of a stack with `recover` there. Glade is not affected.
 @pub fun recover (h : Request -> Response ! { Exn String, Log | e })
     : Request -> Response ! { Log | e } =
   \(req : Request) ->
@@ -160,6 +164,13 @@ fun pad3 (n : Int) : String =
 -- `Access-Control-Allow-Origin` added if the origin is let in. An origin that
 -- is not gets no CORS headers, and the browser keeps the response from the
 -- page that asked.
+--
+-- Apply it once, around everything it is to cover. Nested -- a `cors` around
+-- a group's handler and another around the whole router -- the outer one
+-- answers every preflight before the inner is reached, and a response passes
+-- through both, so it says what the outer one lets in, not the inner. And
+-- `corsDefaults` lets any site's page call every route: for an API that
+-- changes anything, name the origins.
 @pub fun cors (c : Cors) (h : Request -> Response ! e) : Request -> Response ! e =
   \(req : Request) ->
     match header "Origin" req with

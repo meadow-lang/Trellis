@@ -7,26 +7,48 @@
 --
 -- Each connection is answered on a green thread of its own, a request at a
 -- time, and kept for the next unless either side says `Connection: close`.
--- Before a body is read its size is checked: a `Content-Length` over
--- `maxBody` is answered `413 Content Too Large` without reading any of it,
--- and a chunked body is read only as far as `maxBody`. A head -- the request
--- line and the headers -- over `maxHead` bytes is answered `431`. A read
--- waits at most `timeout` milliseconds.
+--
+-- Limits, each in `Config`:
+--
+-- - a body's size is checked before it is read: a `Content-Length` over
+--   `maxBody` is answered `413 Content Too Large` without reading any of it,
+--   and a chunked body is read only as far as `maxBody`;
+-- - a head -- the request line and the headers -- over `maxHead` bytes is
+--   answered `431`;
+-- - a read waits at most `timeout` milliseconds;
+-- - a request may take at most `deadline` milliseconds, from waiting for its
+--   first byte to writing its answer's last: past it the connection is
+--   closed, wherever it was -- reading, in the handler, or writing to a
+--   client that reads slowly (`Std.Net` has no timeout for a write, so a
+--   watchdog thread cancels the connection's);
+-- - at most `maxConnections` connections are answered at once; the next
+--   waits, unaccepted, until one ends.
 --
 -- What is not plainly one request is refused with `400`, and the connection
 -- closed: both `Content-Length` and `Transfer-Encoding`, two lengths that
--- differ, a length that is not digits, a header line without a name, a name
--- with a space before its colon, a line folded onto the one before. A
+-- differ, a length that is not digits, `Transfer-Encoding` from an HTTP/1.0
+-- client, a header line without a name, a name with a space before its
+-- colon, a line folded onto the one before, a control character in the
+-- target or a header, a chunk's size line that is not RFC 9112's, and an
+-- HTTP/1.1 request without exactly one well-formed `Host`. A
 -- `Transfer-Encoding` other than `chunked` is `501`. These are the
 -- disagreements a proxy in front could resolve differently, and so smuggle a
 -- request past it.
 --
--- A response is checked before it is sent (`Trellis.Response.check`): one
--- that cannot be sent safely is logged and answered `500` instead. Its
--- `Content-Length` and `Transfer-Encoding` are the server's to say, from its
--- body, and any it set are dropped -- except a `HEAD` response's length,
--- which is the length the `GET` would have had. A `HEAD` response, a `204`
--- and a `304` are sent without a body.
+-- A target may be a path (`/a?b`) or a whole URL (`http://host/a?b`); a
+-- `#fragment` is dropped. One empty line before a request line is skipped.
+--
+-- A response is checked before it is sent (`Trellis.Response.checkResponse`):
+-- one that cannot be sent safely is logged and answered `500` instead. Its
+-- `Content-Length`, `Transfer-Encoding` and `Connection` are the server's to
+-- say, from its body, and any the handler set are dropped. A `HEAD`
+-- response, a `204` and a `304` are sent without a body; a `HEAD` response
+-- says the length its body has. A `Date` is added where the handler gave
+-- none.
+--
+-- A handler that fails -- a division by zero, a pattern no case matched --
+-- ends its connection with no answer, and the failure is logged. Wrap it in
+-- `Trellis.Middleware.isolate` to answer `500` instead.
 
 use Std.Net as Net
 use Std.Net (Net, Stream, Listener)
@@ -34,11 +56,13 @@ use Std.Http as Http
 use Std.Log as Log
 use Std.Log (Log)
 use Std.Thread as Thread
+use Std.Time as Time
+use Std.Stm (TVar, newTVarIO, atomically, readTVar, writeTVar, check)
 use Std.String as S
 use Std.Collections.Vector as V
 use Std.Maybe as M
 use Trellis.Request (Request)
-use Trellis.Response (Response, Body, checkResponse, text, setHeader, withoutHeader, responseHeader)
+use Trellis.Response (Response, Body, checkResponse, text, setHeader, responseHeader)
 use Trellis.Middleware (internalError, clean)
 use Trellis.Buffer (joinBytes)
 
@@ -51,13 +75,21 @@ use Trellis.Buffer (joinBytes)
   -- The most bytes a request's line and headers may be, together.
   maxHead : Int,
   -- The longest, in milliseconds, a read waits for a client.
-  timeout : Int
+  timeout : Int,
+  -- The longest, in milliseconds, one request may take, from waiting for it
+  -- to the last byte of its answer; 0 for no limit.
+  deadline : Int,
+  -- The most connections answered at once; 0 for no limit.
+  maxConnections : Int
 }
 
--- `127.0.0.1:8080`, a body of up to 1 MiB, a head of up to 32 KiB, and 30
--- seconds for a read.
+-- `127.0.0.1:8080`; a body of up to 1 MiB and a head of up to 32 KiB; 30
+-- seconds for a read and 60 for a request; 1024 connections at once.
 @pub def defaults : Config =
-  Config { host = "127.0.0.1", port = 8080, maxBody = 1048576, maxHead = 32768, timeout = 30000 }
+  Config {
+    host = "127.0.0.1", port = 8080, maxBody = 1048576, maxHead = 32768, timeout = 30000,
+    deadline = 60000, maxConnections = 1024
+  }
 
 -- `h` serving on `cfg.host`'s `cfg.port`, until the program ends.
 @pub fun serve (cfg : Config) (h : Request -> Response ! Eff) : Result String () ! Eff =
@@ -72,13 +104,43 @@ use Trellis.Buffer (joinBytes)
 -- closed. What a test wants: listen on port 0, ask `Std.Net.port` which port
 -- that is, serve on a thread, and close the listener to stop.
 @pub fun serveOn (cfg : Config) (l : Listener) (h : Request -> Response ! Eff) : () ! Eff =
-  match Net.accept l with
-  | Err why ->
-      (match Net.port l with
-       | Err _ -> ()
-       | Ok _ -> (let u = Log.warn "accept: ${why}" in serveOn cfg l h))
-  | Ok (s, peer) ->
-      (let t = Thread.spawn (\() -> connection cfg s peer h bytesEmpty) in serveOn cfg l h)
+  acceptFrom cfg l h (newTVarIO 0)
+
+-- `open` counts the connections being answered.
+fun acceptFrom (cfg : Config) (l : Listener) (h : Request -> Response ! Eff) (open : TVar Int)
+    : () ! Eff =
+  let u =
+    if cfg.maxConnections > 0 then atomically (\() -> check (readTVar open < cfg.maxConnections))
+    else ()
+  in match Net.accept l with
+     | Err why ->
+         (match Net.port l with
+          | Err _ -> ()
+          | Ok _ ->
+              -- Out of file handles, say: wait a little rather than spin.
+              (let v = Log.warn "accept: ${why}" in
+               let w = Time.sleep 100 in
+               acceptFrom cfg l h open))
+     | Ok (s, peer) ->
+         (let v = atomically (\() -> writeTVar open (readTVar open + 1)) in
+          let ticks = Thread.newChannel () in
+          let t = Thread.spawn (\() -> connection cfg s peer h ticks open) in
+          let w =
+            if cfg.deadline > 0 then
+              (let x = Thread.spawn (\() -> watch cfg.deadline ticks t) in ())
+            else ()
+          in acceptFrom cfg l h open)
+
+-- A connection's watchdog: each `True` on `ticks` is a request begun, and
+-- `False` the connection ended. A request that takes longer than `ms` has
+-- its connection's thread cancelled, which closes the connection.
+fun watch (ms : Int) (ticks : Channel Bool) (t : Task ()) : () ! Eff =
+  match Thread.timeout ms (\() -> Thread.receive ticks) with
+  | Just True -> watch ms ticks t
+  | Just False -> ()
+  | None ->
+      (let u = Log.debug "a request took longer than its deadline, and its connection was closed" in
+       Thread.cancel t)
 
 -- `h` as a `Std.Http` handler, for `Std.Http.serve` or `serveTls`. That server
 -- reads a body whole before `h` is called: put `limitBody` in front of `h`,
@@ -100,11 +162,15 @@ use Trellis.Buffer (joinBytes)
     (match resp.body with
      | Body.Fixed b -> b
      | Body.Chunked next -> drain next [])
-  in Http.Response {
-       status = resp.status,
-       headers = V.filter (\hd -> not (framing (fst hd))) resp.headers,
-       body = if r.method == "HEAD" then bytesEmpty else body
-     }
+  in
+  let own = V.filter (\hd -> not (framing (fst hd))) resp.headers in
+  if r.method == "HEAD" then
+    Http.Response {
+      status = resp.status,
+      headers = V.pushBack own ("Content-Length", show (bytesLength body)),
+      body = bytesEmpty
+    }
+  else Http.Response { status = resp.status, headers = own, body }
 
 fun drain (next : () -> Maybe #[UInt8] ! Eff) (parts : [#[UInt8]]) : #[UInt8] ! Eff =
   match next () with
@@ -208,11 +274,11 @@ fun lineEndAt (b : #[UInt8]) (i : Int) : Maybe Int =
 -- where the reader is then. `from` is where to look for its end: what was
 -- looked through before was not it.
 fun line (s : Stream) (buf : #[UInt8]) (at : Int) (from : Int) (most : Int)
-    : Result Failure (String, #[UInt8], Int) ! { Net | e } =
+    : Result Failure (#[UInt8], #[UInt8], Int) ! { Net | e } =
   match lineEndAt buf from with
   | Just i ->
       if i - at > most then Err (Refuse 400 "a line of the body is too long")
-      else Ok (S.fromBytes (bytesSlice buf at i), buf, i + 2)
+      else Ok (bytesSlice buf at i, buf, i + 2)
   | None ->
       if bytesLength buf - at > most then Err (Refuse 400 "a line of the body is too long")
       else
@@ -238,11 +304,11 @@ fun chunks
     (parts : [#[UInt8]])
     (total : Int)
     : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
-  match line s buf at at 1024 with
+  match line s buf at at 256 with
   | Err f -> Err f
   | Ok (sizeLine, buf1, at1) ->
-      (match hexOf (S.trim (V.getOr "" (S.split ";" sizeLine) 0)) with
-       | None -> Err (Refuse 400 "a chunk's size is not a number")
+      (match chunkSize sizeLine with
+       | None -> Err (Refuse 400 "a chunk's size line is not a size and extensions")
        | Just size ->
            if total + size > cfg.maxBody then Err (Refuse 413 "the body is too large")
            else if size == 0 then
@@ -264,28 +330,33 @@ fun chunks
                       (V.pushBack parts (bytesSlice chunk 0 size))
                       (total + size)))
 
--- The trailer's lines, to the blank one that ends it, and where the reader
--- is then.
+-- The trailer's fields, each a header line as a head's are, to the blank
+-- line that ends them, and where the reader is then. They are checked, and
+-- dropped.
 fun trailer (cfg : Config) (s : Stream) (buf : #[UInt8]) (at : Int) (seen : Int)
     : Result Failure (#[UInt8], Int) ! { Net | e } =
   match line s buf at at 4096 with
   | Err f -> Err f
   | Ok (l, buf1, at1) ->
-      if l == "" then Ok (buf1, at1)
-      else if seen > cfg.maxHead then Err (Refuse 431 "the trailer is too large")
-      else trailer cfg s buf1 at1 (seen + S.byteLength l)
+      if bytesLength l == 0 then Ok (buf1, at1)
+      else if seen + bytesLength l > cfg.maxHead then Err (Refuse 431 "the trailer is too large")
+      else
+        (match headerOf (S.fromBytes l) with
+         | Err f -> Err f
+         | Ok _ -> trailer cfg s buf1 at1 (seen + bytesLength l))
 
--- A hexadecimal size, of at most fifteen digits.
-fun hexOf (t : String) : Maybe Int =
-  if S.isEmpty t or S.byteLength t > 15 then None
-  else
-    V.foldl
-      (\acc b ->
-        M.andThen
-          (\n -> (let d = hexDigit (toInt b) in if d < 0 then None else Just (n * 16 + d)))
-          acc)
-      (Just 0)
-      (V.fromArray (S.toBytes t))
+-- A chunk's size line, RFC 9112's `chunk-size *( BWS ";" BWS ext-name [ BWS
+-- "=" BWS ext-val ] )`: its size, of at most fifteen hexadecimal digits, or
+-- `None` for anything else -- a space or a sign before the size, a control
+-- character, an extension that is not a token or a quoted string.
+@pub(pkg) fun chunkSize (b : #[UInt8]) : Maybe Int =
+  let n = hexRun b 0 in
+  if n == 0 or n > 15 then None
+  else if not (extensionsFrom b n) then None
+  else Just (V.foldl (\acc i -> acc * 16 + hexDigit (toInt (arrayGet b i))) 0 (V.range 0 n))
+
+fun hexRun (b : #[UInt8]) (i : Int) : Int =
+  if i < bytesLength b and hexDigit (toInt (arrayGet b i)) >= 0 then hexRun b (i + 1) else i
 
 fun hexDigit (c : Int) : Int =
   if c >= 48 and c <= 57 then c - 48
@@ -293,41 +364,94 @@ fun hexDigit (c : Int) : Int =
   else if c >= 65 and c <= 70 then c - 55
   else 0 - 1
 
+fun extensionsFrom (b : #[UInt8]) (i : Int) : Bool =
+  if i >= bytesLength b then True
+  else
+    (let j = spaces b i in
+     if j >= bytesLength b or arrayGet b j != 59 then False
+     else
+       (let k = spaces b (j + 1) in
+        let t = tokenEnd b k in
+        if t == k then False
+        else
+          (let m = spaces b t in
+           if m < bytesLength b and arrayGet b m == 61 then
+             (let v = spaces b (m + 1) in
+              if v < bytesLength b and arrayGet b v == 34 then
+                (match quotedEnd b (v + 1) with
+                 | Just e -> extensionsFrom b e
+                 | None -> False)
+              else (let te = tokenEnd b v in if te == v then False else extensionsFrom b te))
+           else extensionsFrom b t)))
+
+-- Past any spaces and tabs from `i`.
+fun spaces (b : #[UInt8]) (i : Int) : Int =
+  if i < bytesLength b and (arrayGet b i == 32 or arrayGet b i == 9) then spaces b (i + 1) else i
+
+-- Past a token's characters from `i`.
+fun tokenEnd (b : #[UInt8]) (i : Int) : Int =
+  if i < bytesLength b and tokenByte (toInt (arrayGet b i)) then tokenEnd b (i + 1) else i
+
+-- Past the end of a quoted string whose opening quote is before `i`.
+fun quotedEnd (b : #[UInt8]) (i : Int) : Maybe Int =
+  if i >= bytesLength b then None
+  else
+    (let c = toInt (arrayGet b i) in
+     if c == 34 then Just (i + 1)
+     else if c == 92 then
+       (if i + 1 < bytesLength b and quotable (toInt (arrayGet b (i + 1))) then quotedEnd b (i + 2)
+        else None)
+     else if c == 9
+       or c == 32
+       or c == 33
+       or (c >= 35 and c <= 91)
+       or (c >= 93 and c <= 126)
+       or c >= 128 then quotedEnd b (i + 1)
+     else None)
+
+fun quotable (c : Int) : Bool = c == 9 or (c >= 32 and c != 127)
+
+fun tokenByte (n : Int) : Bool =
+  (n >= 48 and n <= 57)
+    or (n >= 65 and n <= 90)
+    or (n >= 97 and n <= 122)
+    or V.elem n [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
+
+fun tokenName (name : String) : Bool =
+  not (S.isEmpty name) and V.all (\b -> tokenByte (toInt b)) (V.fromArray (S.toBytes name))
+
+-- A header line, `name: value`, or why it is refused.
+fun headerOf (l : String) : Result Failure (String, String) =
+  if S.startsWith " " l or S.startsWith "\t" l then
+    Err (Refuse 400 "a header is folded onto the line before")
+  else
+    (match S.indexOf ":" l with
+     | None -> Err (Refuse 400 "a header line has no colon")
+     | Just i ->
+         (let name = S.take l i in
+          let value = S.trim (S.drop l (i + 1)) in
+          let bytes = V.fromArray (S.toBytes value) in
+          if not (tokenName name) then Err (Refuse 400 "a header's name is not a token")
+          else if V.any (\b -> b == 0) bytes then
+            Err (Refuse 400 "a header's value has a NUL in it")
+          else if V.any (\b -> b == 10 or b == 13) bytes then
+            Err (Refuse 400 "a header's value has a line break in it")
+          else if V.any (\b -> (b < 32 and b != 9) or b == 127) bytes then
+            Err (Refuse 400 "a header's value has a control character in it")
+          else Ok (name, value)))
+
 -- The headers of a head's lines after the first, or why they are refused.
 fun headersOf (lines : [String]) : Result Failure [(String, String)] =
   V.foldl
-    (\acc line ->
+    (\acc l ->
       match acc with
       | Err f -> Err f
       | Ok hs ->
-          if S.startsWith " " line or S.startsWith "\t" line then
-            Err (Refuse 400 "a header is folded onto the line before")
-          else
-            (match S.indexOf ":" line with
-             | None -> Err (Refuse 400 "a header line has no colon")
-             | Just i ->
-                 (let name = S.take line i in
-                  let value = S.trim (S.drop line (i + 1)) in
-                  if not (tokenName name) then Err (Refuse 400 "a header's name is not a token")
-                  else if not
-                    (V.all
-                       (\b -> b != 0 and b != 10 and b != 13)
-                       (V.fromArray (S.toBytes value))) then
-                    Err (Refuse 400 "a header's value has a line break in it")
-                  else Ok (V.pushBack hs (name, value)))))
+          (match headerOf l with
+           | Err f -> Err f
+           | Ok h -> Ok (V.pushBack hs h)))
     (Ok [])
     lines
-
-fun tokenName (name : String) : Bool =
-  not (S.isEmpty name)
-    and V.all
-      (\b ->
-        (let n = toInt b in
-         (n >= 48 and n <= 57)
-           or (n >= 65 and n <= 90)
-           or (n >= 97 and n <= 122)
-           or V.elem n [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]))
-      (V.fromArray (S.toBytes name))
 
 -- Every value of the headers called `name`.
 fun allOf (name : String) (headers : [(String, String)]) : [String] =
@@ -339,11 +463,13 @@ data Framing = NoBody | Length Int | Chunks
 
 use Framing.*
 
-fun framingOf (cfg : Config) (headers : [(String, String)]) : Result Failure Framing =
+fun framingOf (cfg : Config) (old : Bool) (headers : [(String, String)]) : Result Failure Framing =
   let encodings = allOf "Transfer-Encoding" headers in
   let lengths = allOf "Content-Length" headers in
   if not (V.isEmpty encodings) then
-    (if not (V.isEmpty lengths) then Err (Refuse 400 "both Content-Length and Transfer-Encoding")
+    (if old then Err (Refuse 400 "Transfer-Encoding from an HTTP/1.0 client")
+     else if not (V.isEmpty lengths) then
+       Err (Refuse 400 "both Content-Length and Transfer-Encoding")
      else if V.len encodings == 1 and S.toLower (V.getOr "" encodings 0) == "chunked" then Ok Chunks
      else Err (Refuse 501 "a Transfer-Encoding other than chunked"))
   else
@@ -359,69 +485,117 @@ fun framingOf (cfg : Config) (headers : [(String, String)]) : Result Failure Fra
            (let n = M.unwrapOr 0 (S.toInt first) in
             if n > cfg.maxBody then Err (Refuse 413 "the body is too large") else Ok (Length n)))
 
--- A request from `s`, what came after it, and whether the connection is to
--- be kept for another.
+-- A request target's path and query: of a path, `/a?b`, or of a whole URL,
+-- `http://host/a?b`, with any `#fragment` dropped. `None` for anything else.
+@pub(pkg) fun targetOf (target : String) : Maybe (String, String) =
+  let t =
+    (match S.indexOf "#" target with
+     | Just i -> S.take target i
+     | None -> target)
+  in
+  let low = S.toLower t in
+  let local =
+    if S.startsWith "/" t then Just t
+    else if S.startsWith "http://" low or S.startsWith "https://" low then
+      (let rest = S.drop t (M.unwrapOr 0 (S.indexOf "://" t) + 3) in
+       let cut =
+         V.foldl
+           (\at mark ->
+             (match S.indexOf mark rest with
+              | Just i -> min at i
+              | None -> at))
+           (S.byteLength rest)
+           ["/", "?"]
+       in if cut == 0 then None
+          else
+            (let after = S.drop rest cut in
+             Just (if S.startsWith "/" after then after else S.concat "/" after)))
+    else None
+  in match local with
+     | None -> None
+     | Just p ->
+         (match S.indexOf "?" p with
+          | Just i -> Just (S.take p i, S.drop p (i + 1))
+          | None -> Just (p, ""))
+
+-- A `Host` value: a name or an address, and a port, with nothing that could
+-- make it mean a path or another authority.
+@pub(pkg) fun validHost (h : String) : Bool =
+  V.all
+    (\b ->
+      (let n = toInt b in
+       (n >= 48 and n <= 58)
+         or (n >= 65 and n <= 91)
+         or n == 93
+         or (n >= 97 and n <= 122)
+         or V.elem n [33, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 59, 61, 95, 126]))
+    (V.fromArray (S.toBytes h))
+
+-- A request from `s`, what came after it, whether the connection is to be
+-- kept for another, and whether the client speaks HTTP/1.0.
 fun readRequest (cfg : Config) (s : Stream) (peer : String) (have : #[UInt8])
-    : Result Failure (Request, #[UInt8], Bool) ! { Net | e } =
+    : Result Failure (Request, #[UInt8], Bool, Bool) ! { Net | e } =
   match readHead cfg s have with
   | Err f -> Err f
   | Ok (head, rest) ->
-      (let lines = S.split "\r\n" (S.fromBytes head) in
+      (let all = S.split "\r\n" (S.fromBytes head) in
+       let lines = if V.getOr "x" all 0 == "" then V.drop all 1 else all in
        let words = S.split " " (V.getOr "" lines 0) in
        match (V.get words 0, V.get words 1, V.get words 2, V.len words) with
        | (Just method, Just target, Just version, 3) ->
            if not (tokenName method) then Err (Refuse 400 "the method is not a token")
-           else if not (S.startsWith "/" target) then Err (Refuse 400 "the target is not a path")
+           else if V.any (\b -> b < 33 or b == 127) (V.fromArray (S.toBytes target)) then
+             Err (Refuse 400 "the target has a control character in it")
            else if version != "HTTP/1.1" and version != "HTTP/1.0" then
              Err (Refuse 505 "only HTTP/1.1 and HTTP/1.0 are spoken here")
            else
-             (match headersOf (V.drop lines 1) with
-              | Err f -> Err f
-              | Ok headers ->
-                  (match framingOf cfg headers with
-                   | Err f -> Err f
-                   | Ok framing ->
-                       (let u = continueIfAsked s headers framing in
-                        match bodyOf cfg s framing rest with
-                        | Err f -> Err f
-                        | Ok (body, after) ->
-                            (let (path, query) =
-                               (match S.indexOf "?" target with
-                                | Just i -> (S.take target i, S.drop target (i + 1))
-                                | None -> (target, ""))
-                             in
-                             let connection = S.toLower (S.join "," (allOf "Connection" headers)) in
-                             let keep =
-                               if version == "HTTP/1.0" then S.contains "keep-alive" connection
-                               else not (S.contains "close" connection)
-                             in Ok (
-                                  Request {
-                                    method,
-                                    path,
-                                    query,
-                                    headers,
-                                    body,
-                                    params = [],
-                                    remote = peer
-                                  },
-                                  after,
-                                  keep
-                                )))))
+             (match (targetOf target, headersOf (V.drop lines 1)) with
+              | (None, _) -> Err (Refuse 400 "the target is not a path or a URL")
+              | (_, Err f) -> Err f
+              | (Just (path, query), Ok headers) ->
+                  (let old = version == "HTTP/1.0" in
+                   let hosts = allOf "Host" headers in
+                   if not old and V.len hosts != 1 then
+                     Err (Refuse 400 "an HTTP/1.1 request has one Host")
+                   else if not (V.all validHost hosts) then
+                     Err (Refuse 400 "the Host is not a host")
+                   else
+                     (match framingOf cfg old headers with
+                      | Err f -> Err f
+                      | Ok framing ->
+                          (let u = if old then () else continueIfAsked s headers framing in
+                           match bodyOf cfg s framing rest with
+                           | Err f -> Err f
+                           | Ok (body, after) ->
+                               (let connection =
+                                  S.toLower (S.join "," (allOf "Connection" headers))
+                                in
+                                let keep =
+                                  if old then S.contains "keep-alive" connection
+                                  else not (S.contains "close" connection)
+                                in Ok (
+                                     Request {
+                                       method,
+                                       path,
+                                       query,
+                                       headers,
+                                       body,
+                                       params = [],
+                                       remote = peer
+                                     },
+                                     after,
+                                     keep,
+                                     old
+                                   ))))))
        | _ -> Err (Refuse 400 "not a request line"))
 
--- A client that sent `Expect: 100-continue` waits to be told to send the body.
+-- A client that sent `Expect: 100-continue`, and has a body to send, waits to
+-- be told to.
 fun continueIfAsked (s : Stream) (headers : [(String, String)]) (framing : Framing)
     : () ! { Net | e } =
-  match (Http.header "Expect" headers, framing) with
-  | (Just v, Length _) ->
-      if S.toLower v == "100-continue" then
-        (let w = Net.writeText s "HTTP/1.1 100 Continue\r\n\r\n" in ())
-      else ()
-  | (Just v, Chunks) ->
-      if S.toLower v == "100-continue" then
-        (let w = Net.writeText s "HTTP/1.1 100 Continue\r\n\r\n" in ())
-      else ()
-  | _ -> ()
+  let asked = M.unwrapOr "" (M.map S.toLower (Http.header "Expect" headers)) == "100-continue" in
+  let hasBody = (match framing with | NoBody -> False | _ -> True) in
+  if asked and hasBody then (let w = Net.writeText s "HTTP/1.1 100 Continue\r\n\r\n" in ()) else ()
 
 fun bodyOf (cfg : Config) (s : Stream) (framing : Framing) (rest : #[UInt8])
     : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
@@ -435,7 +609,7 @@ fun bodyOf (cfg : Config) (s : Stream) (framing : Framing) (rest : #[UInt8])
 
 -- --- writing a response ------------------------------------------------------
 
--- `Content-Length` and `Transfer-Encoding`: the server's to say.
+-- `Content-Length`, `Transfer-Encoding` and `Connection`: the server's to say.
 fun framing (name : String) : Bool =
   let n = S.toLower name in
   n == "content-length" or n == "transfer-encoding" or n == "connection"
@@ -449,55 +623,50 @@ fun safe (r : Response) : Response ! { Log | e } =
 fun headLines (headers : [(String, String)]) : String =
   S.concatAll (V.map (\h -> match h with | (n, v) -> "${n}: ${v}\r\n") headers)
 
--- `r`, answering `method`, to `s`. Whether the connection can be kept after.
-fun writeResponse (s : Stream) (method : String) (r : Response) (keep : Bool)
+-- `r`, answering `method` from a client of HTTP/1.0 if `old`, to `s`.
+-- Whether the connection can be kept after.
+fun writeResponse (s : Stream) (method : String) (old : Bool) (r : Response) (keep : Bool)
     : Result String Bool ! Eff =
   let resp = safe r in
-  let bodiless =
-    method == "HEAD" or resp.status == 204 or resp.status == 304 or resp.status < 200
+  let noBody = resp.status == 204 or resp.status == 304 in
+  let bodiless = method == "HEAD" or noBody in
+  let dated =
+    if M.isSome (responseHeader "Date" resp) then [] else [("Date", httpDate (Time.now ()))]
   in
-  let own = V.filter (\h -> not (framing (fst h))) resp.headers in
-  let headLength =
-    if method == "HEAD" then responseHeader "Content-Length" resp |> M.keepIf validLength else None
-  in match resp.body with
-     | Body.Fixed b ->
-         (let sized =
-            if resp.status == 204 or resp.status == 304 or resp.status < 200 then []
-            else
-              (match headLength with
-               | Just n ->
-                   if bytesLength b == 0 then [("Content-Length", n)]
-                   else [("Content-Length", show (bytesLength b))]
-               | None -> [("Content-Length", show (bytesLength b))])
-          in
-          let head =
-            "HTTP/1.1 ${show resp.status} ${Http.reason resp.status}\r\n${headLines (V.concat [own, sized, [("Connection", if keep then "keep-alive" else "close")]])}\r\n"
-          in match Net.writeText s head with
-             | Err why -> Err why
-             | Ok _ ->
-                 if bodiless or bytesLength b == 0 then Ok keep
-                 else
-                   (match Net.write s b with
-                    | Err why -> Err why
-                    | Ok _ -> Ok keep))
-     | Body.Chunked next ->
-         if bodiless then
-           (let head =
-              "HTTP/1.1 ${show resp.status} ${Http.reason resp.status}\r\n${headLines (V.pushBack own ("Connection", if keep then "keep-alive" else "close"))}\r\n"
-            in match Net.writeText s head with
-               | Err why -> Err why
-               | Ok _ -> Ok keep)
-         else
-           (let head =
-              "HTTP/1.1 ${show resp.status} ${Http.reason resp.status}\r\n${headLines (V.concat [own, [("Transfer-Encoding", "chunked"), ("Connection", if keep then "keep-alive" else "close")]])}\r\n"
-            in match Net.writeText s head with
-               | Err why -> Err why
-               | Ok _ -> writeChunks s next keep)
+  let own = V.concat [V.filter (\h -> not (framing (fst h))) resp.headers, dated] in
+  let start = "HTTP/1.1 ${show resp.status} ${reason resp.status}\r\n" in
+  match resp.body with
+  | Body.Fixed b ->
+      (let sized = if noBody then [] else [("Content-Length", show (bytesLength b))] in
+       let head = "${start}${headLines (V.concat [own, sized, [connectionHeader keep]])}\r\n" in
+       match Net.writeText s head with
+       | Err why -> Err why
+       | Ok _ ->
+           if bodiless or bytesLength b == 0 then Ok keep
+           else
+             (match Net.write s b with
+              | Err why -> Err why
+              | Ok _ -> Ok keep))
+  | Body.Chunked next ->
+      if bodiless then
+        (match Net.writeText
+           s
+           "${start}${headLines (V.pushBack own (connectionHeader keep))}\r\n" with
+         | Err why -> Err why
+         | Ok _ -> Ok keep)
+      else if old then
+        -- HTTP/1.0 has no chunks: the stream is gathered, and sent with its
+        -- length.
+        writeResponse s method old { resp | body = Body.Fixed (drain next []) } keep
+      else
+        (let head =
+           "${start}${headLines (V.concat [own, [("Transfer-Encoding", "chunked"), connectionHeader keep]])}\r\n"
+         in match Net.writeText s head with
+            | Err why -> Err why
+            | Ok _ -> writeChunks s next keep)
 
-fun validLength (v : String) : Bool =
-  not (S.isEmpty v)
-    and S.byteLength v <= 18
-    and V.all (\b -> S.isDigitByte b) (V.fromArray (S.toBytes v))
+fun connectionHeader (keep : Bool) : (String, String) =
+  ("Connection", if keep then "keep-alive" else "close")
 
 fun writeChunks (s : Stream) (next : () -> Maybe #[UInt8] ! Eff) (keep : Bool)
     : Result String Bool ! Eff =
@@ -523,38 +692,101 @@ fun hexText (n : Int) : String =
   if n < 16 then S.take (S.drop "0123456789abcdef" n) 1
   else S.concat (hexText (n / 16)) (S.take (S.drop "0123456789abcdef" (n % 16)) 1)
 
+-- The phrase a status is said with.
+@pub fun reason (status : Int) : String =
+  match status with
+  | 413 -> "Content Too Large"
+  | 414 -> "URI Too Long"
+  | 415 -> "Unsupported Media Type"
+  | 418 -> "I'm a teapot"
+  | 421 -> "Misdirected Request"
+  | 422 -> "Unprocessable Content"
+  | 426 -> "Upgrade Required"
+  | 428 -> "Precondition Required"
+  | 429 -> "Too Many Requests"
+  | 431 -> "Request Header Fields Too Large"
+  | 451 -> "Unavailable For Legal Reasons"
+  | 505 -> "HTTP Version Not Supported"
+  | 410 -> "Gone"
+  | 411 -> "Length Required"
+  | 412 -> "Precondition Failed"
+  | 406 -> "Not Acceptable"
+  | _ -> Http.reason status
+
+-- A time as an HTTP date: `Sun, 06 Nov 1994 08:49:37 GMT`.
+@pub fun httpDate (ms : Int) : String =
+  let t = Time.utc ms in
+  "${S.take (Time.weekdayName t.weekday) 3}, ${two t.day} ${S.take (Time.monthName t.month) 3} ${show t.year} ${two t.hour}:${two t.minute}:${two t.second} GMT"
+
+fun two (n : Int) : String = if n < 10 then "0${show n}" else show n
+
 -- --- a connection ------------------------------------------------------------
 
--- The requests of one connection, each answered, until it is closed.
+-- The requests of one connection, each answered, until it is closed. `ticks`
+-- tells the watchdog each request begun, and the end; `open` counts the
+-- connections being answered. A handler that fails ends the thread: its
+-- release says so, closes nothing it need not (the runtime closes the
+-- socket), and lets the next connection in.
 fun connection
     (cfg : Config)
     (s : Stream)
     (peer : String)
     (h : Request -> Response ! Eff)
+    (ticks : Channel Bool)
+    (open : TVar Int)
+    : () ! Eff =
+  let answering = newRef "" in
+  let u =
+    Thread.defer (\() ->
+      (let a = getRef answering in
+       let b =
+         if a == "" then ()
+         else Log.error "${a} ended with no answer: its handler failed, or it took too long"
+       in
+       let c = if cfg.deadline > 0 then Thread.send ticks False else () in
+       atomically (\() -> writeTVar open (readTVar open - 1))))
+  in
+  let v = requests cfg s peer h ticks answering bytesEmpty in
+  Net.close s
+
+fun requests
+    (cfg : Config)
+    (s : Stream)
+    (peer : String)
+    (h : Request -> Response ! Eff)
+    (ticks : Channel Bool)
+    (answering : Ref String)
     (have : #[UInt8])
     : () ! Eff =
   let t = Net.setTimeout s cfg.timeout in
+  let k = if cfg.deadline > 0 then Thread.send ticks True else () in
   match readRequest cfg s peer have with
-  | Err Gone -> Net.close s
+  | Err Gone -> ()
   | Err (Refuse status why) ->
       (let u = Log.debug "refused a request from ${peer}: ${why}" in
-       let w = writeResponse s "GET" (text status "${why}\n") False in
-       let d = linger s in
-       Net.close s)
-  | Ok (req, rest, keep) ->
-      (match writeResponse s req.method (h req) keep with
-       | Err why -> (let u = Log.debug "a response was not sent: ${why}" in Net.close s)
-       | Ok True -> connection cfg s peer h rest
-       | Ok False -> Net.close s)
+       let w = writeResponse s "GET" False (text status "${why}\n") False in
+       linger s)
+  | Ok (req, rest, keep, old) ->
+      (let a = setRef answering "${clean req.method} ${clean req.path}" in
+       let resp = h req in
+       let b = setRef answering "" in
+       match writeResponse s req.method old resp keep with
+       | Err why -> Log.debug "a response was not sent: ${why}"
+       | Ok True -> requests cfg s peer h ticks answering rest
+       | Ok False -> ())
 
 -- Before closing on a client that may still be sending -- a body refused
 -- unread -- read what it sends for a moment, so that the close does not reset
--- the connection before it has read the answer.
-fun linger (s : Stream) : () ! { Net | e } = let t = Net.setTimeout s 200 in lingerFor s 1048576
+-- the connection before it has read the answer: up to a megabyte, for at
+-- most a second.
+fun linger (s : Stream) : () ! Eff =
+  let t = Net.setTimeout s 200 in
+  lingerFor s 1048576 (Time.monotonic () + 1000000000)
 
-fun lingerFor (s : Stream) (left : Int) : () ! { Net | e } =
-  if left <= 0 then ()
+fun lingerFor (s : Stream) (left : Int) (stopAt : Int) : () ! Eff =
+  if left <= 0 or Time.monotonic () > stopAt then ()
   else
     (match Net.read s 65536 with
      | Err _ -> ()
-     | Ok more -> if bytesLength more == 0 then () else lingerFor s (left - bytesLength more))
+     | Ok more ->
+         if bytesLength more == 0 then () else lingerFor s (left - bytesLength more) stopAt)

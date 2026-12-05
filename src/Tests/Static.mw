@@ -66,9 +66,26 @@ use Std.Maybe as M
   let c = assertEq (safeParts "") (Just []) "the directory itself" in
   let refused =
     filter (\p -> M.isSome (safeParts p)) [
-      "..", "a/../b", "./a", "/etc", "a\\b", "C:", ".git/config", "a\tb", "a/.hidden"
+      "..", "a/../b", "./a", "/etc", "a\\b", "C:", ".git/config", "a\tb", "a/.hidden", "ENV~1",
+      "HTPASS~1", "a/b~", "index.html.", "index.html ", "a./b", "CON", "nul.txt", "Com1",
+      "lpt9.log", "aux", "f:stream"
     ]
-  in assertEq refused [] "each refused"
+  in
+  let d = assertEq refused [] "each refused" in
+  assertEq (safeParts "a b/c.d.txt") (Just ["a b", "c.d.txt"]) "spaces and dots inside are names"
+
+@test fun windowsAliasesOfAHiddenFileAreRefused () =
+  let dir = site "aliases" in
+  let tries =
+    [
+      "/static/ENV~1", "/static/env~1", "/static/index.html.", "/static/index.html%20",
+      "/static/index.html%2E", "/static/CON", "/static/nul.txt"
+    ]
+  in
+  let results = map (\t -> (t, (let (s, ty, body) = fetch dir t in s))) tries in
+  let a = assertEq (filter (\x -> snd x != 404) results) [] "every one is 404" in
+  let u = removeDirAll dir in
+  ()
 
 @test fun aTypeIsTheExtensions () =
   let a = assertEq (contentType "a/b.JS") "text/javascript; charset=utf-8" "any case" in

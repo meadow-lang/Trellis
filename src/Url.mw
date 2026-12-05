@@ -115,3 +115,18 @@ fun hexDigit (n : Int) : UInt8 = stringByteAt "0123456789ABCDEF" n
 @pub fun segments (path : String) : [String] =
   let p = if S.startsWith "/" path then S.drop path 1 else path in
   if S.isEmpty p then [] else S.split "/" p
+
+-- --- numbers -----------------------------------------------------------------
+
+-- `s` as a whole number, if it is one written the one way: digits, with a
+-- `-` before them for a negative one, no leading zeros, not `-0`, and at
+-- most eighteen digits, so that it fits an `Int`. A route's `:name:int`
+-- checks a segment as it was sent, so `%31` is not `1` there.
+@pub fun wholeNumber (s : String) : Maybe Int =
+  let digits = if S.startsWith "-" s then S.drop s 1 else s in
+  if S.isEmpty digits
+    or S.byteLength digits > 18
+    or not (V.all (\b -> S.isDigitByte b) (V.fromArray (S.toBytes digits)))
+    or (S.startsWith "0" digits and digits != "0")
+    or s == "-0" then None
+  else S.toInt s

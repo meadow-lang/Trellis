@@ -52,6 +52,15 @@ jobs:
       - name: Test (Glade)
         run: meadow test
       - name: Test (Silo)
-        run: meadow test --runtime silo
+        # `silo_h1_known` skips the one test Silo is known to fail, until the
+        # runtime is fixed; the next step runs it there alone.
+        run: meadow test --runtime silo --cfg silo_h1_known
+      - name: Test (Silo, known to fail until the runtime is fixed)
+        # A raise answered by `recover` under `logRequests` or `timing` takes
+        # the process down after the 500 is sent, on Silo only. When this
+        # passes, drop `continue-on-error`, the step above's flag, and the
+        # flag in src/Tests/Server.mw.
+        continue-on-error: true
+        run: meadow test . aRaiseUnderRecoverAndLoggingLeavesTheServerServing --runtime silo
       - name: Test the example
         run: meadow test examples/Notes

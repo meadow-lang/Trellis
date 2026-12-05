@@ -104,3 +104,8 @@ fun answer (method : String) (target : String) : (Int, String) =
        "first"
 
 fun resultMaybe (r : Result e a) : Maybe a = match r with | Ok x -> Just x | Err _ -> None
+
+@test fun theRouterRecordsCapturesAsSent () =
+  let r = router [get "/n/:id" (\(q : Request) -> text 200 (show (paramInt "id" q)))] in
+  let a = assertEq (responseText (r (request "GET" "/n/12"))) "Just(12)" "digits" in
+  assertEq (responseText (r (request "GET" "/n/%31%32"))) "None" "escaped digits"

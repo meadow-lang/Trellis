@@ -18,7 +18,8 @@ use Std.Http as Http
 use Trellis.Url as Url
 
 -- A request. `path` and `query` are as the client wrote them, escapes and
--- all; `params` are the route's captures, decoded, and `remote` is the
+-- all; `params` are the route's captures, decoded, `rawParams` the same as
+-- they were sent, and `remote` is the
 -- client's address, where the server knows it.
 @pub record Request = {
   method : String,
@@ -27,6 +28,7 @@ use Trellis.Url as Url
   headers : [(String, String)],
   body : #[UInt8],
   params : [(String, String)],
+  rawParams : [(String, String)],
   remote : String
 }
 
@@ -38,7 +40,16 @@ use Trellis.Url as Url
     (match S.indexOf "?" target with
      | Just i -> (S.take target i, S.drop target (i + 1))
      | None -> (target, ""))
-  in Request { method, path, query, headers = [], body = bytesEmpty, params = [], remote = "" }
+  in Request {
+       method,
+       path,
+       query,
+       headers = [],
+       body = bytesEmpty,
+       params = [],
+       rawParams = [],
+       remote = ""
+     }
 
 @pub fun withBody (body : String) (r : Request) : Request = { r | body = S.toBytes body }
 
@@ -54,6 +65,7 @@ use Trellis.Url as Url
     headers = r.headers,
     body = r.body,
     params = [],
+    rawParams = [],
     remote = ""
   }
 
@@ -65,11 +77,17 @@ use Trellis.Url as Url
 
 -- The capture called `name`, if it is a whole number written the one way
 -- `Trellis.Url.wholeNumber` takes: no sign but `-`, no leading zeros, and no
--- more than eighteen digits, so it fits an `Int`.
+-- more than eighteen digits, so it fits an `Int`. It is read as it was sent,
+-- so `%31` is not `1`, as it is not for a route's `:name:int`. A capture
+-- the router did not record as sent -- one a test put in `params` -- is read
+-- from `params`.
 @pub fun paramInt (name : String) (r : Request) : Maybe Int =
-  match param name r with
-  | Just v -> Url.wholeNumber v
-  | None -> None
+  match Url.lookup name r.rawParams with
+  | Just raw -> Url.wholeNumber raw
+  | None ->
+      (match param name r with
+       | Just v -> Url.wholeNumber v
+       | None -> None)
 
 -- --- the query string --------------------------------------------------------
 

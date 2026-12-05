@@ -122,3 +122,9 @@ fun jsonOf (body : String) : Request =
   in
   let e = assertTrue (isErr (jsonBodyWithin 2 (jsonOf "[[[1]]]"))) "a depth of one's own" in
   assertTrue (isOk (jsonBodyWithin 3 (jsonOf "[[{}]]"))) "within it"
+
+@test fun paramIntReadsTheCaptureAsSent () =
+  let r = { request "GET" "/" | params = [("id", "1")], rawParams = [("id", "%31")] } in
+  let a = assertEq (paramInt "id" r) None "an escape is not a digit" in
+  let b = assertEq (param "id" r) (Just "1") "though the capture is decoded" in
+  assertEq (paramInt "id" { r | rawParams = [] }) (Just 1) "params alone, for a test"

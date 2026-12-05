@@ -24,6 +24,11 @@
 -- - at most `maxConnections` connections are answered at once; the next
 --   waits, unaccepted, until one ends.
 --
+-- The deadline is the whole server's. A stream meant to run long -- server-
+-- sent events, a large download -- is served by a second `serve`, on a port
+-- of its own, with `deadline = 0` and a `maxConnections` sized for it, and
+-- the router of the first leaves those routes out.
+--
 -- What is not plainly one request is refused with `400`, and the connection
 -- closed: both `Content-Length` and `Transfer-Encoding`, two lengths that
 -- differ, a length that is not digits, `Transfer-Encoding` from an HTTP/1.0
@@ -35,8 +40,11 @@
 -- disagreements a proxy in front could resolve differently, and so smuggle a
 -- request past it.
 --
--- A target may be a path (`/a?b`) or a whole URL (`http://host/a?b`); a
--- `#fragment` is dropped. One empty line before a request line is skipped.
+-- A target may be a path (`/a?b`) or a whole URL (`http://host/a?b`), whose
+-- authority is then the request's `Host`; a URL with a user in it, and a `#`
+-- anywhere, are refused. One empty line before a request line is skipped.
+-- A stream to an HTTP/1.0 client is written as it comes, and ends with the
+-- connection.
 --
 -- A response is checked before it is sent (`Trellis.Response.checkResponse`):
 -- one that cannot be sent safely is logged and answered `500` instead. Its
@@ -77,7 +85,8 @@ use Trellis.Buffer (joinBytes)
   -- The longest, in milliseconds, a read waits for a client.
   timeout : Int,
   -- The longest, in milliseconds, one request may take, from waiting for it
-  -- to the last byte of its answer; 0 for no limit.
+  -- to the last byte of its answer; 0 for no limit. See above for a stream
+  -- that is to run longer.
   deadline : Int,
   -- The most connections answered at once; 0 for no limit.
   maxConnections : Int
@@ -109,10 +118,9 @@ use Trellis.Buffer (joinBytes)
 -- `open` counts the connections being answered.
 fun acceptFrom (cfg : Config) (l : Listener) (h : Request -> Response ! Eff) (open : TVar Int)
     : () ! Eff =
-  let u =
-    if cfg.maxConnections > 0 then atomically (\() -> check (readTVar open < cfg.maxConnections))
-    else ()
-  in match Net.accept l with
+  if not (roomFor cfg l open) then ()
+  else
+    (match Net.accept l with
      | Err why ->
          (match Net.port l with
           | Err _ -> ()
@@ -123,17 +131,48 @@ fun acceptFrom (cfg : Config) (l : Listener) (h : Request -> Response ! Eff) (op
                acceptFrom cfg l h open))
      | Ok (s, peer) ->
          (let v = atomically (\() -> writeTVar open (readTVar open + 1)) in
-          let ticks = Thread.newChannel () in
-          let t = Thread.spawn (\() -> connection cfg s peer h ticks open) in
-          let w =
-            if cfg.deadline > 0 then
-              (let x = Thread.spawn (\() -> watch cfg.deadline ticks t) in ())
-            else ()
-          in acceptFrom cfg l h open)
+          let w = Thread.spawn (\() -> supervise cfg s peer h open) in
+          acceptFrom cfg l h open))
+
+-- Whether there is room for one more connection, waiting until there is;
+-- `False` if `l` is closed meanwhile. The wait is a transaction, which a
+-- closed listener cannot wake, so it gives up every quarter of a second to
+-- look.
+fun roomFor (cfg : Config) (l : Listener) (open : TVar Int) : Bool ! Eff =
+  if cfg.maxConnections <= 0 then True
+  else
+    (match Thread.timeout 250 (\() ->
+       atomically (\() -> check (readTVar open < cfg.maxConnections))) with
+     | Just _ -> True
+     | None ->
+         (match Net.port l with
+          | Err _ -> False
+          | Ok _ -> roomFor cfg l open))
+
+-- A connection's supervisor, which nothing cancels. It gives the
+-- connection's place back however the connection ends -- returning, failing,
+-- or cancelled, even before it began -- and is its watchdog.
+fun supervise
+    (cfg : Config)
+    (s : Stream)
+    (peer : String)
+    (h : Request -> Response ! Eff)
+    (open : TVar Int)
+    : () ! Eff =
+  let u = Thread.defer (\() -> atomically (\() -> writeTVar open (readTVar open - 1))) in
+  let ticks = Thread.newChannel () in
+  let t = Thread.spawn (\() -> connection cfg s peer h ticks) in
+  let w = if cfg.deadline > 0 then watch cfg.deadline ticks t else () in
+  Thread.await t
 
 -- A connection's watchdog: each `True` on `ticks` is a request begun, and
 -- `False` the connection ended. A request that takes longer than `ms` has
 -- its connection's thread cancelled, which closes the connection.
+--
+-- A request that begins just as the last one's time runs out may be taken
+-- for the last one, and cancelled with it: `Std.Thread.timeout` reports the
+-- sleep when the two end together. That only ever cuts a connection at its
+-- deadline, never lets one run past it.
 fun watch (ms : Int) (ticks : Channel Bool) (t : Task ()) : () ! Eff =
   match Thread.timeout ms (\() -> Thread.receive ticks) with
   | Just True -> watch ms ticks t
@@ -154,14 +193,21 @@ fun watch (ms : Int) (ticks : Channel Bool) (t : Task ()) : () ! Eff =
       headers = r.headers,
       body = r.body,
       params = [],
+      rawParams = [],
       remote = ""
     }
   in
-  let resp = safe (h req) in
-  let body =
-    (match resp.body with
-     | Body.Fixed b -> b
-     | Body.Chunked next -> drain next [])
+  let answer = safe (h req) in
+  let (resp, body) =
+    (match answer.body with
+     | Body.Fixed b -> (answer, b)
+     | Body.Chunked next ->
+         (match drain next [] 0 with
+          | Just b -> (answer, b)
+          | None ->
+              (let u =
+                 Log.error "a stream for Std.Http was over ${show gatherMost} bytes, and not sent"
+               in (internalError (), S.toBytes "internal server error\n"))))
   in
   let own = V.filter (\hd -> not (framing (fst hd))) resp.headers in
   if r.method == "HEAD" then
@@ -172,10 +218,18 @@ fun watch (ms : Int) (ticks : Channel Bool) (t : Task ()) : () ! Eff =
     }
   else Http.Response { status = resp.status, headers = own, body }
 
-fun drain (next : () -> Maybe #[UInt8] ! Eff) (parts : [#[UInt8]]) : #[UInt8] ! Eff =
-  match next () with
-  | Just chunk -> drain next (V.pushBack parts chunk)
-  | None -> joinBytes parts
+-- The most of a stream `asHttp` gathers to hand `Std.Http` whole.
+def gatherMost : Int = 16777216
+
+-- A stream's chunks, joined; `None` past `gatherMost` bytes, where the rest
+-- is not asked for.
+fun drain (next : () -> Maybe #[UInt8] ! Eff) (parts : [#[UInt8]]) (got : Int)
+    : Maybe #[UInt8] ! Eff =
+  if got > gatherMost then None
+  else
+    (match next () with
+     | Just chunk -> drain next (V.pushBack parts chunk) (got + bytesLength chunk)
+     | None -> Just (joinBytes parts))
 
 -- --- reading a request -------------------------------------------------------
 --
@@ -485,17 +539,15 @@ fun framingOf (cfg : Config) (old : Bool) (headers : [(String, String)]) : Resul
            (let n = M.unwrapOr 0 (S.toInt first) in
             if n > cfg.maxBody then Err (Refuse 413 "the body is too large") else Ok (Length n)))
 
--- A request target's path and query: of a path, `/a?b`, or of a whole URL,
--- `http://host/a?b`, with any `#fragment` dropped. `None` for anything else.
-@pub(pkg) fun targetOf (target : String) : Maybe (String, String) =
-  let t =
-    (match S.indexOf "#" target with
-     | Just i -> S.take target i
-     | None -> target)
-  in
+-- A request target's authority (empty but for a whole URL), path and query:
+-- of a path, `/a?b`, or of a whole URL, `http://host/a?b`. `None` for
+-- anything else, a `#` anywhere -- a fragment is not the client's to send --
+-- and a URL with a user in it (`http://u@host/`).
+@pub(pkg) fun targetOf (t : String) : Maybe (String, String, String) =
   let low = S.toLower t in
-  let local =
-    if S.startsWith "/" t then Just t
+  let parts =
+    if S.contains "#" t then None
+    else if S.startsWith "/" t then Just ("", t)
     else if S.startsWith "http://" low or S.startsWith "https://" low then
       (let rest = S.drop t (M.unwrapOr 0 (S.indexOf "://" t) + 3) in
        let cut =
@@ -506,30 +558,61 @@ fun framingOf (cfg : Config) (old : Bool) (headers : [(String, String)]) : Resul
               | None -> at))
            (S.byteLength rest)
            ["/", "?"]
-       in if cut == 0 then None
-          else
-            (let after = S.drop rest cut in
-             Just (if S.startsWith "/" after then after else S.concat "/" after)))
+       in
+       let authority = S.take rest cut in
+       if cut == 0 or S.contains "@" authority then None
+       else
+         (let after = S.drop rest cut in
+          Just (authority, if S.startsWith "/" after then after else S.concat "/" after)))
     else None
-  in match local with
+  in match parts with
      | None -> None
-     | Just p ->
+     | Just (authority, p) ->
          (match S.indexOf "?" p with
-          | Just i -> Just (S.take p i, S.drop p (i + 1))
-          | None -> Just (p, ""))
+          | Just i -> Just (authority, S.take p i, S.drop p (i + 1))
+          | None -> Just (authority, p, ""))
 
--- A `Host` value: a name or an address, and a port, with nothing that could
--- make it mean a path or another authority.
+-- A `Host` value, RFC 3986's `host [":" port]`: a name of letters, digits,
+-- `-._~!$&'()*+,;=` and escapes, or an IPv6 address in brackets; then
+-- perhaps a port, 0 to 65535. Nothing that could make it mean a path, a user
+-- or another authority.
 @pub(pkg) fun validHost (h : String) : Bool =
+  if S.startsWith "[" h then
+    (match S.indexOf "]" h with
+     | None -> False
+     | Just i -> ipv6 (S.slice h 1 i) and portPart (S.drop h (i + 1)))
+  else
+    (match S.indexOf ":" h with
+     | Just i -> regName (S.take h i) and portPart (S.drop h i)
+     | None -> regName h)
+
+fun portPart (rest : String) : Bool =
+  if S.isEmpty rest then True
+  else if not (S.startsWith ":" rest) then False
+  else
+    (let d = S.drop rest 1 in
+     not (S.isEmpty d)
+       and S.byteLength d <= 5
+       and V.all (\b -> S.isDigitByte b) (V.fromArray (S.toBytes d))
+       and M.unwrapOr 65536 (S.toInt d) <= 65535)
+
+fun ipv6 (a : String) : Bool =
+  S.contains ":" a
+    and V.all
+      (\b ->
+        (let n = toInt b in
+         (n >= 48 and n <= 58) or (n >= 65 and n <= 70) or (n >= 97 and n <= 102) or n == 46))
+      (V.fromArray (S.toBytes a))
+
+fun regName (n : String) : Bool =
   V.all
     (\b ->
-      (let n = toInt b in
-       (n >= 48 and n <= 58)
-         or (n >= 65 and n <= 91)
-         or n == 93
-         or (n >= 97 and n <= 122)
-         or V.elem n [33, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 59, 61, 95, 126]))
-    (V.fromArray (S.toBytes h))
+      (let c = toInt b in
+       (c >= 48 and c <= 57)
+         or (c >= 65 and c <= 90)
+         or (c >= 97 and c <= 122)
+         or V.elem c [33, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 59, 61, 95, 126]))
+    (V.fromArray (S.toBytes n))
 
 -- A request from `s`, what came after it, whether the connection is to be
 -- kept for another, and whether the client speaks HTTP/1.0.
@@ -552,12 +635,14 @@ fun readRequest (cfg : Config) (s : Stream) (peer : String) (have : #[UInt8])
              (match (targetOf target, headersOf (V.drop lines 1)) with
               | (None, _) -> Err (Refuse 400 "the target is not a path or a URL")
               | (_, Err f) -> Err f
-              | (Just (path, query), Ok headers) ->
+              | (Just (authority, path, query), Ok sent) ->
                   (let old = version == "HTTP/1.0" in
-                   let hosts = allOf "Host" headers in
-                   if not old and V.len hosts != 1 then
+                   let hosts = allOf "Host" sent in
+                   let headers = withAuthority authority sent in
+                   if V.len hosts > 1 then Err (Refuse 400 "a request has at most one Host")
+                   else if not old and V.len hosts != 1 then
                      Err (Refuse 400 "an HTTP/1.1 request has one Host")
-                   else if not (V.all validHost hosts) then
+                   else if not (V.all validHost hosts) or not (validHost authority) then
                      Err (Refuse 400 "the Host is not a host")
                    else
                      (match framingOf cfg old headers with
@@ -581,6 +666,7 @@ fun readRequest (cfg : Config) (s : Stream) (peer : String) (have : #[UInt8])
                                        headers,
                                        body,
                                        params = [],
+                                       rawParams = [],
                                        remote = peer
                                      },
                                      after,
@@ -588,6 +674,12 @@ fun readRequest (cfg : Config) (s : Stream) (peer : String) (have : #[UInt8])
                                      old
                                    ))))))
        | _ -> Err (Refuse 400 "not a request line"))
+
+-- `headers` with their `Host` as `authority` says, where the target was a
+-- whole URL: RFC 9112 has the target's authority win.
+fun withAuthority (authority : String) (headers : [(String, String)]) : [(String, String)] =
+  if S.isEmpty authority then headers
+  else V.pushBack (V.filter (\h -> S.toLower (fst h) != "host") headers) ("Host", authority)
 
 -- A client that sent `Expect: 100-continue`, and has a body to send, waits to
 -- be told to.
@@ -655,9 +747,17 @@ fun writeResponse (s : Stream) (method : String) (old : Bool) (r : Response) (ke
          | Err why -> Err why
          | Ok _ -> Ok keep)
       else if old then
-        -- HTTP/1.0 has no chunks: the stream is gathered, and sent with its
-        -- length.
-        writeResponse s method old { resp | body = Body.Fixed (drain next []) } keep
+        -- HTTP/1.0 has no chunks: the body is written as it comes, and ends
+        -- where the connection does (RFC 9112, 6.3). A write that fails --
+        -- the client has gone -- stops it.
+        (match Net.writeText
+           s
+           "${start}${headLines (V.pushBack own (connectionHeader False))}\r\n" with
+         | Err why -> Err why
+         | Ok _ ->
+             (match writeRaw s next with
+              | Err why -> Err why
+              | Ok _ -> Ok False))
       else
         (let head =
            "${start}${headLines (V.concat [own, [("Transfer-Encoding", "chunked"), connectionHeader keep]])}\r\n"
@@ -687,6 +787,16 @@ fun writeChunks (s : Stream) (next : () -> Maybe #[UInt8] ! Eff) (keep : Bool)
                   (match Net.writeText s "\r\n" with
                    | Err why -> Err why
                    | Ok _ -> writeChunks s next keep)))
+
+fun writeRaw (s : Stream) (next : () -> Maybe #[UInt8] ! Eff) : Result String () ! Eff =
+  match next () with
+  | None -> Ok ()
+  | Just chunk ->
+      if bytesLength chunk == 0 then writeRaw s next
+      else
+        (match Net.write s chunk with
+         | Err why -> Err why
+         | Ok _ -> writeRaw s next)
 
 fun hexText (n : Int) : String =
   if n < 16 then S.take (S.drop "0123456789abcdef" n) 1
@@ -723,17 +833,14 @@ fun two (n : Int) : String = if n < 10 then "0${show n}" else show n
 -- --- a connection ------------------------------------------------------------
 
 -- The requests of one connection, each answered, until it is closed. `ticks`
--- tells the watchdog each request begun, and the end; `open` counts the
--- connections being answered. A handler that fails ends the thread: its
--- release says so, closes nothing it need not (the runtime closes the
--- socket), and lets the next connection in.
+-- tells the watchdog each request begun, and the end. A handler that fails
+-- ends the thread: its release says so, and the runtime closes the socket.
 fun connection
     (cfg : Config)
     (s : Stream)
     (peer : String)
     (h : Request -> Response ! Eff)
     (ticks : Channel Bool)
-    (open : TVar Int)
     : () ! Eff =
   let answering = newRef "" in
   let u =
@@ -742,9 +849,7 @@ fun connection
        let b =
          if a == "" then ()
          else Log.error "${a} ended with no answer: its handler failed, or it took too long"
-       in
-       let c = if cfg.deadline > 0 then Thread.send ticks False else () in
-       atomically (\() -> writeTVar open (readTVar open - 1))))
+       in if cfg.deadline > 0 then Thread.send ticks False else ()))
   in
   let v = requests cfg s peer h ticks answering bytesEmpty in
   Net.close s

@@ -48,15 +48,21 @@ use Trellis.Response (Response, text, status, setHeader, withHeader, responseHea
 -- range -- answers `500 Internal Server Error` instead of ending the
 -- connection with no answer. The request, and the response, are copied
 -- between the threads; what `h` captures has to be something a thread may be
--- given (a `TVar` may; a `Ref` may not).
+-- given (a `TVar` may; a `Ref` may not). The handler's thread is cancelled
+-- if the request's is -- by the server's deadline, say -- so isolated work
+-- ends with its request.
 @pub fun isolate (h : Request -> Response ! Eff) : Request -> Response ! Eff =
   \(req : Request) ->
     (let answers = Thread.newChannel () in
-     let t =
-       Thread.spawn (\() ->
-         (let u = Thread.defer (\() -> Thread.send answers None) in
-          Thread.send answers (Just (h req))))
-     in match Thread.receive answers with
+     let got =
+       Thread.bracket
+         (\() ->
+           Thread.spawn (\() ->
+             (let u = Thread.defer (\() -> Thread.send answers None) in
+              Thread.send answers (Just (h req)))))
+         (\t -> Thread.cancel t)
+         (\t -> Thread.receive answers)
+     in match got with
         | Just resp -> resp
         | None ->
             (let u = Log.error "${req.method} ${clean req.path} failed in its handler" in

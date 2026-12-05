@@ -74,28 +74,40 @@ fun fit
     (segs : [String])
     (i : Int)
     (j : Int)
-    (got : [(String, String)])
+    (got : [(String, String, String)])
     (prefix : Bool)
-    : Maybe ([(String, String)], [String]) =
+    : Maybe ([(String, String, String)], [String]) =
   if i >= V.len pieces then (if j >= V.len segs or prefix then Just (got, V.drop segs j) else None)
   else
     (match V.getOr (Word "") pieces i with
      | Rest name ->
-         Just (V.pushBack got (name, S.join "/" (V.map Url.decodeSegment (V.drop segs j))), [])
+         (let rest = V.drop segs j in
+          Just (
+            V.pushBack got (name, S.join "/" (V.map Url.decodeSegment rest), S.join "/" rest),
+            []
+          ))
      | piece ->
          if j >= V.len segs then None
          else
-           (let seg = Url.decodeSegment (V.getOr "" segs j) in
+           (let raw = V.getOr "" segs j in
+            let seg = Url.decodeSegment raw in
             match piece with
             | Word w -> if w == seg then fit pieces segs (i + 1) (j + 1) got prefix else None
             | Capture name ->
                 if S.isEmpty seg then None
-                else fit pieces segs (i + 1) (j + 1) (V.pushBack got (name, seg)) prefix
+                else fit pieces segs (i + 1) (j + 1) (V.pushBack got (name, seg, raw)) prefix
             | IntCapture name ->
-                if M.isSome (Url.wholeNumber (V.getOr "" segs j)) then
-                  fit pieces segs (i + 1) (j + 1) (V.pushBack got (name, seg)) prefix
+                if M.isSome (Url.wholeNumber raw) then
+                  fit pieces segs (i + 1) (j + 1) (V.pushBack got (name, seg, raw)) prefix
                 else None
             | Rest _ -> None))
+
+-- `req` with the captures `got`, decoded and as sent, after those it has.
+fun withCaptures (got : [(String, String, String)]) (req : Request) : Request =
+  {
+    req | params = V.append req.params (V.map (\c -> match c with | (n, v, raw) -> (n, v)) got),
+    rawParams = V.append req.rawParams (V.map (\c -> match c with | (n, v, raw) -> (n, raw)) got)
+  }
 
 -- --- routes ------------------------------------------------------------------
 
@@ -110,9 +122,9 @@ fun fit
     match fit pieces segs 0 0 [] False with
     | None -> Missed
     | Just (got, _) ->
-        if req.method == method then Answered (halting h { req | params = V.append req.params got })
+        if req.method == method then Answered (halting h (withCaptures got req))
         else if method == "GET" and req.method == "HEAD" then
-          Answered (halting h { req | params = V.append req.params got })
+          Answered (halting h (withCaptures got req))
         else if method == "GET" then Refused ["GET", "HEAD"]
         else Refused [method]
 
@@ -147,7 +159,7 @@ fun fit
   \(req : Request) (segs : [String]) ->
     match fit pieces segs 0 0 [] False with
     | None -> Missed
-    | Just (got, _) -> Answered (halting h { req | params = V.append req.params got })
+    | Just (got, _) -> Answered (halting h (withCaptures got req))
 
 -- `routes` under `prefix`: `group "/api" [get "/health" h]` answers
 -- `GET /api/health`. The prefix may capture, as a pattern does.
@@ -157,7 +169,7 @@ fun fit
   \(req : Request) (segs : [String]) ->
     match fit pieces segs 0 0 [] True with
     | None -> Missed
-    | Just (got, rest) -> firstOf routes { req | params = V.append req.params got } rest 0 []
+    | Just (got, rest) -> firstOf routes (withCaptures got req) rest 0 []
 
 -- The first of `routes` to answer; else the methods any refused for, if any
 -- did; else missed. A route after the one that answers is not tried.

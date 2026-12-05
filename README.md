@@ -106,7 +106,9 @@ of up to 1 MiB and a head of up to 32 KiB; waits 30 seconds for a read; gives
 a request 60 seconds in all (`deadline`), from waiting for it to writing the
 last byte of its answer, so a client that reads slowly is cut off too; and
 answers 1024 connections at once (`maxConnections`), the next waiting to be
-accepted:
+accepted. The deadline is the whole server's: serve a stream meant to run long
+(server-sent events, a large download) from a second `serve` on a port of its
+own, with `deadline = 0` and a `maxConnections` of its own.
 
 ```meadow
 serve { defaults | host = "0.0.0.0", port = 3000, maxBody = 65536 } app
@@ -120,8 +122,12 @@ is a header folded onto the line before or with a space before its colon:
 these are what request smuggling is made of. So is a chunk's size line that is
 not RFC 9112's, a trailer field that is not a header, `Transfer-Encoding` from
 an HTTP/1.0 client, a control character in the target, and an HTTP/1.1 request
-without exactly one well-formed `Host`. A target may also be a whole URL
-(`http://host/a?b`). `asHttp` adapts a handler to `Std.Http.serve` and
+without exactly one well-formed `Host` (`host[:port]`, IPv6 in brackets, a port
+up to 65535), or any request with two. A target may also be a whole URL
+(`http://host/a?b`), whose authority is then the `Host` the handler sees; one
+with a user in it, and a `#` anywhere in a target, are refused. A stream to an
+HTTP/1.0 client is written as it comes and ends with the connection; it stops
+when the client goes. `asHttp` adapts a handler to `Std.Http.serve` and
 `serveTls`, which read a body whole first.
 
 A handler that fails -- a division by zero, a pattern no case matched -- ends
@@ -151,7 +157,8 @@ release, on Silo leave `logRequests` and `timing` out of a stack that has
   characters, and any name beginning with a dot. For Windows it also refuses
   a `~` anywhere (short names: `ENV~1` is `.env`), a name ending in a dot or
   a space (`index.html.` is `index.html`), and device names (`CON`,
-  `nul.txt`). Names are matched as the file system matches them, so on
+  `nul.txt`, `con .txt`, `COM¹`), taking a name's part before its first dot,
+without trailing spaces and dots, as Windows does. Names are matched as the file system matches them, so on
   Windows and macOS `INDEX.HTML` is `index.html`: nothing hidden is reached
   that way, but two URLs can name one file. It cannot see symbolic links:
   keep none in the directory it serves.
@@ -164,10 +171,10 @@ release, on Silo leave `logRequests` and `timing` out of a stack that has
   ranges, and a large file is held in memory while it is sent.
 - A connection's deadline is kept by cancelling its thread from a watchdog,
   as `Std.Net` has no timeout for a write: it ends the connection, not just
-  the write.
+  the write. There is no deadline per route.
+- `asHttp` gathers a stream whole for `Std.Http`, up to 16 MiB, and answers
+  `500` for a longer one.
 - No TLS of its own: use `asHttp` with `Std.Http.serveTls`.
-- A stream to an HTTP/1.0 client is gathered whole and sent with its length,
-  so an endless one never ends there.
 - No multipart forms, sessions, templates or WebSockets.
 
 ## AI disclosure

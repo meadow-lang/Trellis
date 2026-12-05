@@ -70,14 +70,23 @@ fun unsafePart (p : String) : Bool =
     or S.contains "~" p
     or S.endsWith "." p
     or S.endsWith " " p
-    or V.elem (S.toLower (V.getOr "" (S.split "." p) 0)) devices
+    or V.elem (deviceBase p) devices
+
+-- What Windows takes a name for when it looks for a device: what comes
+-- before the first dot, without the spaces and dots after it, in small
+-- letters. `con .txt` is `con`.
+fun deviceBase (p : String) : String = S.toLower (trimEnd (V.getOr "" (S.split "." p) 0))
+
+fun trimEnd (s : String) : String =
+  if S.endsWith " " s or S.endsWith "." s then trimEnd (S.take s (S.byteLength s - 1)) else s
 
 -- The names Windows keeps for devices, whatever their extension.
 def devices : [String] =
   V.concat [
     ["con", "prn", "aux", "nul", "conin$", "conout$"],
     V.map (\n -> "com${show n}") (V.range 0 10),
-    V.map (\n -> "lpt${show n}") (V.range 0 10)
+    V.map (\n -> "lpt${show n}") (V.range 0 10),
+    ["com¹", "com²", "com³", "lpt¹", "lpt²", "lpt³"]
   ]
 
 -- Not a control character, a backslash or a colon.

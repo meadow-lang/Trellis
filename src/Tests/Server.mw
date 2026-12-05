@@ -11,6 +11,7 @@ use Std.String as S
 use Std.Maybe as M
 use Std.Log as Log
 use Std.Exn (Exn, raise)
+use Std.Stm (newTVarIO, readTVarIO, atomically, readTVar, writeTVar)
 use Trellis.Request
 use Trellis.Response
 use Trellis.Router
@@ -284,7 +285,7 @@ fun chunked (sizeLine : String) : String =
        exchange p "GET / HTTP/1.1\r\nHost: x\r\nX-A: a${S.fromBytes #[toUInt8 0]}b\r\n\r\n"
      in assertTrue (S.contains "NUL" nul) "a NUL is said to be one"))
 
-@test fun aTargetMayBeAWholeUrlAndLosesItsFragment () =
+@test fun aTargetMayBeAWholeUrl () =
   withServer small echo (\p ->
     (let a =
        assertTrue
@@ -301,11 +302,16 @@ fun chunked (sizeLine : String) : String =
          "no path"
      in
      let c =
-       assertTrue
-         (S.endsWith
-            "GET /f  "
-            (exchange p "GET /f#frag HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+       assertEq
+         (statusOf (exchange p "GET /f#frag HTTP/1.1\r\nHost: x\r\n\r\n"))
+         "HTTP/1.1 400"
          "a fragment"
+     in
+     let g =
+       assertEq
+         (statusOf (exchange p "GET http://u:pw@x/ HTTP/1.1\r\nHost: x\r\n\r\n"))
+         "HTTP/1.1 400"
+         "a user"
      in
      let d =
        assertTrue
@@ -480,3 +486,111 @@ fun sized (r : Request) : Response = text 200 "${r.method} ${r.path} ${show (byt
     (let raw =
        "POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n${S.repeat "1\r\nx\r\n" 30000}0\r\n\r\n"
      in assertTrue (S.endsWith "POST /c 30000" (exchange p raw)) "thirty thousand chunks"))
+
+fun hostOf (r : Request) : Response = text 200 (M.unwrapOr "none" (header "Host" r))
+
+@test fun aWholeUrlsAuthorityIsTheHost () =
+  withServer small hostOf (\p ->
+    (let a =
+       assertTrue
+         (S.endsWith
+            "\r\n\r\nreal.example:8080"
+            (exchange
+               p
+               "GET http://real.example:8080/a HTTP/1.1\r\nHost: other\r\nConnection: close\r\n\r\n"))
+         "the target's"
+     in assertTrue
+          (S.endsWith "\r\n\r\nold.example" (exchange p "GET http://old.example/ HTTP/1.0\r\n\r\n"))
+          "added for HTTP/1.0"))
+
+@test fun aHostIsAHostAndAPort () =
+  withServer small echo (\p ->
+    (let withHost (h : String) =
+       statusOf (exchange p "GET / HTTP/1.1\r\nHost: ${h}\r\nConnection: close\r\n\r\n")
+     in
+     let taken =
+       filter (\h -> withHost h != "HTTP/1.1 200") [
+         "x", "x:0", "x:65535", "[::1]", "[::1]:443", "1.2.3.4:80", ""
+       ]
+     in
+     let a = assertEq taken [] "each taken" in
+     let refused =
+       filter (\h -> withHost h != "HTTP/1.1 400") [
+         "x:65536", "x:", "x:-1", "x:8a", "[::1", "[zz::1]", "[::1]x", "a:1:2", "a b"
+       ]
+     in
+     let b = assertEq refused [] "each refused" in
+     assertEq
+       (statusOf (exchange p "GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n"))
+       "HTTP/1.1 400"
+       "two, from HTTP/1.0 too"))
+
+-- An endless stream to an HTTP/1.0 client: written as it comes, with no
+-- length and no buffer, and stopped when the client goes.
+@test fun anEndlessStreamToHttp10IsWrittenAsItComesAndStops () =
+  let made = newTVarIO 0 in
+  let chunk = S.toBytes (S.repeat "0123456789abcdef" 4096) in
+  let endless (r : Request) =
+    stream 200 "text/plain" (\() ->
+      (let u = atomically (\() -> writeTVar made (readTVar made + 1)) in Just chunk))
+  in withServer { small | deadline = 0 } endless (\p ->
+       match Net.connect "127.0.0.1" p with
+       | Err why -> assertEq why "" "connect"
+       | Ok c ->
+           (let w = Net.writeText c "GET / HTTP/1.0\r\n\r\n" in
+            let first =
+              (match Net.read c 65536 with
+               | Ok b -> S.fromBytes b
+               | Err _ -> "")
+            in
+            let got = countUpTo c 0 4194304 in
+            let x = Net.close c in
+            let y = Time.sleep 700 in
+            let before = readTVarIO made in
+            let z = Time.sleep 700 in
+            let later = readTVarIO made in
+            let a = assertTrue (S.contains "Connection: close\r\n" first) "closes" in
+            let b =
+              assertFalse
+                (S.contains "Content-Length" first or S.contains "Transfer-Encoding" first)
+                "no length"
+            in
+            let d = assertTrue (got >= 4194304) "read as it came: ${show got}" in
+            let e = assertEq later before "stopped when the client went" in
+            assertTrue (before < 1024) "never far ahead of the client: ${show before} chunks"))
+
+@test fun closingTheListenerAtTheLimitStopsTheServer () =
+  match Net.listen "127.0.0.1" 0 with
+  | Err why -> assertEq why "" "listen"
+  | Ok l ->
+      (let p = (match Net.port l with | Ok n -> n | Err _ -> 0) in
+       let t =
+         Thread.spawn (\() -> Log.silenced (\() -> serveOn { small | maxConnections = 1 } l echo))
+       in match Net.connect "127.0.0.1" p with
+          | Err why -> assertEq why "" "connect"
+          | Ok held ->
+              (let w = Net.writeText held "GET / HTTP/1.1\r\nHost: x\r\n" in
+               let z = Time.sleep 200 in
+               let x = Net.closeListener l in
+               let ended = Thread.timeout 3000 (\() -> Thread.await t) in
+               let y = Net.close held in
+               assertEq ended (Just ()) "serveOn returned"))
+
+@test fun anIsolatedHandlerEndsWithItsRequest () =
+  let finished = newTVarIO False in
+  let slow (r : Request) =
+    (let u = Time.sleep 1500 in
+     let v = atomically (\() -> writeTVar finished True) in
+     text 200 "late")
+  in withServer { small | deadline = 300 } (isolate slow) (\p ->
+       (let answer = exchange p "GET / HTTP/1.1\r\nHost: x\r\n\r\n" in
+        let z = Time.sleep 2000 in
+        let a = assertEq answer "" "cut off at the deadline" in
+        assertEq (readTVarIO finished) False "and its handler with it"))
+
+@test fun aConnectionCancelledAtItsDeadlineGivesItsPlaceBack () =
+  withServer { small | deadline = 300, maxConnections = 1 } echo (\p ->
+    (let stalled = exchange p "GET / HTTP/1.1\r\nHost: x\r\n" in
+     let next = exchange p "GET /next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" in
+     let a = assertEq stalled "" "the first, cut off" in
+     assertTrue (S.endsWith "GET /next  " next) "the next, answered"))

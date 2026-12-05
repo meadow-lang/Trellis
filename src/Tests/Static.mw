@@ -68,11 +68,17 @@ use Std.Maybe as M
     filter (\p -> M.isSome (safeParts p)) [
       "..", "a/../b", "./a", "/etc", "a\\b", "C:", ".git/config", "a\tb", "a/.hidden", "ENV~1",
       "HTPASS~1", "a/b~", "index.html.", "index.html ", "a./b", "CON", "nul.txt", "Com1",
-      "lpt9.log", "aux", "f:stream"
+      "lpt9.log", "aux", "f:stream", "con .txt", "aux .c", "CONOUT$ .x", "COM¹.txt", "lpt²",
+      "nul. .x", "CON ", "prn..txt"
     ]
   in
   let d = assertEq refused [] "each refused" in
-  assertEq (safeParts "a b/c.d.txt") (Just ["a b", "c.d.txt"]) "spaces and dots inside are names"
+  let e =
+    assertEq (safeParts "a b/c.d.txt") (Just ["a b", "c.d.txt"]) "spaces and dots inside are names"
+  in assertEq
+       (safeParts "console.txt")
+       (Just ["console.txt"])
+       "a name that only starts like a device"
 
 @test fun windowsAliasesOfAHiddenFileAreRefused () =
   let dir = site "aliases" in

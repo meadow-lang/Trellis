@@ -7,13 +7,14 @@
 
 use Std.String as S
 use Std.Collections.Vector as V
+use Std.St as St
 
 -- --- decoding ----------------------------------------------------------------
 
--- `s` with its percent-escapes decoded, and `+` as a space where `plus`.
-@pub fun decode (plus : Bool) (s : String) : String =
-  let b = S.toBytes s in
-  S.fromBytes (decodeFrom b 0 plus bytesEmpty)
+-- `s` with its percent-escapes decoded, and `+` as a space where `plus`. In
+-- one pass, into an array written in place: a long body of escapes costs what
+-- it is long, not its square.
+@pub fun decode (plus : Bool) (s : String) : String = S.fromBytes (decodeBytes (S.toBytes s) plus)
 
 -- A path segment, decoded: `+` stays `+` there.
 @pub fun decodeSegment (s : String) : String = decode False s
@@ -21,17 +22,24 @@ use Std.Collections.Vector as V
 -- A query or form value, decoded: `+` is a space there.
 @pub fun decodeQuery (s : String) : String = decode True s
 
-fun decodeFrom (b : #[UInt8]) (i : Int) (plus : Bool) (out : #[UInt8]) : #[UInt8] =
-  if i >= bytesLength b then out
+fun decodeBytes (b : #[UInt8]) (plus : Bool) : #[UInt8] =
+  runSt (\() ->
+    let out = St.newArray (bytesLength b) (toUInt8 0) in
+    let n = decodeInto b out 0 0 plus in
+    bytesSlice (St.freeze out) 0 n)
+
+-- Decode `b` from `i` into `out` from `j`; how many bytes `out` then has.
+fun decodeInto b out i j plus =
+  if i >= bytesLength b then j
   else
     (let c = arrayGet b i in
-     if c == 37 and i + 2 < bytesLength b then
-       (let hi = hexValue (arrayGet b (i + 1)) in
-        let lo = hexValue (arrayGet b (i + 2)) in
-        if hi >= 0 and lo >= 0 then decodeFrom b (i + 3) plus (bytesPush out (hi * 16 + lo))
-        else decodeFrom b (i + 1) plus (bytesPush out c))
-     else if plus and c == 43 then decodeFrom b (i + 1) plus (bytesPush out 32)
-     else decodeFrom b (i + 1) plus (bytesPush out c))
+     let hi = if c == 37 and i + 2 < bytesLength b then hexValue (arrayGet b (i + 1)) else 0 - 1 in
+     let lo = if hi >= 0 then hexValue (arrayGet b (i + 2)) else 0 - 1 in
+     if lo >= 0 then
+       (let u = St.set out j (toUInt8 (hi * 16 + lo)) in decodeInto b out (i + 3) (j + 1) plus)
+     else
+       (let u = St.set out j (if plus and c == 43 then toUInt8 32 else c) in
+        decodeInto b out (i + 1) (j + 1) plus))
 
 -- What a hexadecimal digit is worth, or -1.
 fun hexValue (c : UInt8) : Int =
@@ -45,17 +53,29 @@ fun hexValue (c : UInt8) : Int =
 
 -- `s` with every byte but the unreserved ones -- letters, digits and
 -- `- . _ ~` -- written as `%XX`. What `decode` reads back to `s`.
-@pub fun encode (s : String) : String = S.fromBytes (encodeFrom (S.toBytes s) 0 bytesEmpty)
+@pub fun encode (s : String) : String = escapeExcept unreserved s
 
-fun encodeFrom (b : #[UInt8]) (i : Int) (out : #[UInt8]) : #[UInt8] =
-  if i >= bytesLength b then out
+-- `s` with every byte `keep` says no to written as `%XX`.
+@pub(pkg) fun escapeExcept (keep : Int -> Bool) (s : String) : String =
+  S.fromBytes (encodeBytes keep (S.toBytes s))
+
+fun encodeBytes (keep : Int -> Bool) (b : #[UInt8]) : #[UInt8] =
+  runSt (\() ->
+    let out = St.newArray (3 * bytesLength b) (toUInt8 0) in
+    let n = encodeInto keep b out 0 0 in
+    bytesSlice (St.freeze out) 0 n)
+
+fun encodeInto keep b out i j =
+  if i >= bytesLength b then j
   else
     (let c = arrayGet b i in
-     if unreserved (toInt c) then encodeFrom b (i + 1) (bytesPush out c)
+     let n = toInt c in
+     if keep n then (let u = St.set out j c in encodeInto keep b out (i + 1) (j + 1))
      else
-       (let n = toInt c in
-        let o = bytesPush (bytesPush (bytesPush out 37) (hexDigit (n / 16))) (hexDigit (n % 16)) in
-        encodeFrom b (i + 1) o))
+       (let u = St.set out j (toUInt8 37) in
+        let v = St.set out (j + 1) (hexDigit (n / 16)) in
+        let w = St.set out (j + 2) (hexDigit (n % 16)) in
+        encodeInto keep b out (i + 1) (j + 3)))
 
 fun unreserved (n : Int) : Bool =
   (n >= 48 and n <= 57)

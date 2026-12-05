@@ -40,6 +40,7 @@ use Std.Maybe as M
 use Trellis.Request (Request)
 use Trellis.Response (Response, Body, checkResponse, text, setHeader, withoutHeader, responseHeader)
 use Trellis.Middleware (internalError, clean)
+use Trellis.Buffer (joinBytes)
 
 -- How a server listens, and the most it takes from a client.
 @pub record Config = {
@@ -98,19 +99,25 @@ use Trellis.Middleware (internalError, clean)
   let body =
     (match resp.body with
      | Body.Fixed b -> b
-     | Body.Chunked next -> drain next bytesEmpty)
+     | Body.Chunked next -> drain next [])
   in Http.Response {
        status = resp.status,
        headers = V.filter (\hd -> not (framing (fst hd))) resp.headers,
        body = if r.method == "HEAD" then bytesEmpty else body
      }
 
-fun drain (next : () -> Maybe #[UInt8] ! Eff) (have : #[UInt8]) : #[UInt8] ! Eff =
+fun drain (next : () -> Maybe #[UInt8] ! Eff) (parts : [#[UInt8]]) : #[UInt8] ! Eff =
   match next () with
-  | Just chunk -> drain next (bytesConcat have chunk)
-  | None -> have
+  | Just chunk -> drain next (V.pushBack parts chunk)
+  | None -> joinBytes parts
 
 -- --- reading a request -------------------------------------------------------
+--
+-- What a client sends is read into pieces, joined once when a part of the
+-- request is whole, so that no amount of it, sent however slowly, makes the
+-- server copy what it has again and again. A reader that stops part way
+-- through what it has keeps its place, an index into those bytes, rather
+-- than slicing off the rest.
 
 -- Why a request could not be read: the connection is done with, or the
 -- request is refused with this status and reason.
@@ -127,37 +134,69 @@ fun blankAt (b : #[UInt8]) (i : Int) : Maybe Int =
     and arrayGet b (i + 3) == 10 then Just i
   else blankAt b (i + 1)
 
--- The head, and what came after it.
-fun readHead (cfg : Config) (s : Stream) (have : #[UInt8]) (from : Int)
+-- The head, and what came after it, starting with `have`: what was read
+-- past the request before.
+fun readHead (cfg : Config) (s : Stream) (have : #[UInt8])
     : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
-  match blankAt have from with
-  | Just i ->
-      if i > cfg.maxHead then Err (Refuse 431 "the request's head is too large")
-      else Ok (bytesSlice have 0 i, bytesSlice have (i + 4) (bytesLength have))
-  | None ->
-      if bytesLength have > cfg.maxHead then Err (Refuse 431 "the request's head is too large")
-      else
-        (match Net.read s 16384 with
-         | Err _ -> Err Gone
-         | Ok more ->
-             if bytesLength more == 0 then Err Gone
-             else readHead cfg s (bytesConcat have more) (max 0 (bytesLength have - 3)))
+  if bytesLength have == 0 then headFrom cfg s [] 0 bytesEmpty
+  else headWith cfg s [] 0 bytesEmpty have
 
--- At least `n` bytes, starting with `have`.
-fun readAtLeast (s : Stream) (have : #[UInt8]) (n : Int) : Result Failure #[UInt8] ! { Net | e } =
-  if bytesLength have >= n then Ok have
+-- `parts` are the `total` bytes so far, `tail` the last three of them.
+fun headFrom (cfg : Config) (s : Stream) (parts : [#[UInt8]]) (total : Int) (tail : #[UInt8])
+    : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
+  match Net.read s 16384 with
+  | Err _ -> Err Gone
+  | Ok more -> if bytesLength more == 0 then Err Gone else headWith cfg s parts total tail more
+
+-- The same, with `more` just read: only it, and the three bytes before it,
+-- are looked through for the blank line.
+fun headWith
+    (cfg : Config)
+    (s : Stream)
+    (parts : [#[UInt8]])
+    (total : Int)
+    (tail : #[UInt8])
+    (more : #[UInt8])
+    : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
+  let window = bytesConcat tail more in
+  let all = V.pushBack parts more in
+  match blankAt window 0 with
+  | Just k ->
+      (let i = total - bytesLength tail + k in
+       if i > cfg.maxHead then Err (Refuse 431 "the request's head is too large")
+       else (let b = joinBytes all in Ok (bytesSlice b 0 i, bytesSlice b (i + 4) (bytesLength b))))
+  | None ->
+      (let now = total + bytesLength more in
+       if now > cfg.maxHead then Err (Refuse 431 "the request's head is too large")
+       else
+         headFrom
+           cfg
+           s
+           all
+           now
+           (bytesSlice window (max 0 (bytesLength window - 3)) (bytesLength window)))
+
+-- Exactly `n` bytes from `buf` at `at`, reading what is missing, and where
+-- the reader is then.
+fun takeBytes (s : Stream) (buf : #[UInt8]) (at : Int) (n : Int)
+    : Result Failure (#[UInt8], #[UInt8], Int) ! { Net | e } =
+  if bytesLength buf - at >= n then Ok (bytesSlice buf at (at + n), buf, at + n)
   else
-    (match Net.read s (max 16384 (n - bytesLength have)) with
+    (let first = bytesSlice buf at (bytesLength buf) in
+     match gather s [first] (bytesLength first) n with
+     | Err f -> Err f
+     | Ok b -> Ok (bytesSlice b 0 n, b, n))
+
+-- Pieces read until there are at least `n` bytes, joined.
+fun gather (s : Stream) (parts : [#[UInt8]]) (got : Int) (n : Int)
+    : Result Failure #[UInt8] ! { Net | e } =
+  if got >= n then Ok (joinBytes parts)
+  else
+    (match Net.read s (max 16384 (min 1048576 (n - got))) with
      | Err _ -> Err Gone
      | Ok more ->
-         if bytesLength more == 0 then Err Gone else readAtLeast s (bytesConcat have more) n)
-
--- Exactly `n` bytes, and what came after them.
-fun readExact (s : Stream) (have : #[UInt8]) (n : Int)
-    : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
-  match readAtLeast s have n with
-  | Err f -> Err f
-  | Ok b -> Ok (bytesSlice b 0 n, bytesSlice b n (bytesLength b))
+         if bytesLength more == 0 then Err Gone
+         else gather s (V.pushBack parts more) (got + bytesLength more) n)
 
 -- Where the first `\r\n` at or after `i` starts.
 fun lineEndAt (b : #[UInt8]) (i : Int) : Maybe Int =
@@ -165,50 +204,76 @@ fun lineEndAt (b : #[UInt8]) (i : Int) : Maybe Int =
   else if arrayGet b i == 13 and arrayGet b (i + 1) == 10 then Just i
   else lineEndAt b (i + 1)
 
--- A line, of at most `most` bytes, and what came after it.
-fun readLine (s : Stream) (have : #[UInt8]) (most : Int)
-    : Result Failure (String, #[UInt8]) ! { Net | e } =
-  match lineEndAt have 0 with
+-- A line of at most `most` bytes from `buf` at `at`, without its `\r\n`, and
+-- where the reader is then. `from` is where to look for its end: what was
+-- looked through before was not it.
+fun line (s : Stream) (buf : #[UInt8]) (at : Int) (from : Int) (most : Int)
+    : Result Failure (String, #[UInt8], Int) ! { Net | e } =
+  match lineEndAt buf from with
   | Just i ->
-      if i > most then Err (Refuse 400 "a chunk's line is too long")
-      else Ok (S.fromBytes (bytesSlice have 0 i), bytesSlice have (i + 2) (bytesLength have))
+      if i - at > most then Err (Refuse 400 "a line of the body is too long")
+      else Ok (S.fromBytes (bytesSlice buf at i), buf, i + 2)
   | None ->
-      if bytesLength have > most then Err (Refuse 400 "a chunk's line is too long")
+      if bytesLength buf - at > most then Err (Refuse 400 "a line of the body is too long")
       else
         (match Net.read s 16384 with
          | Err _ -> Err Gone
          | Ok more ->
-             if bytesLength more == 0 then Err Gone else readLine s (bytesConcat have more) most)
+             if bytesLength more == 0 then Err Gone
+             else
+               (let pending = bytesSlice buf at (bytesLength buf) in
+                line s (bytesConcat pending more) 0 (max 0 (bytesLength pending - 1)) most))
 
 -- A chunked body, joined, and what came after it; refused once it is more
 -- than `cfg.maxBody`.
-fun readChunked (cfg : Config) (s : Stream) (have : #[UInt8]) (body : #[UInt8])
+fun readChunked (cfg : Config) (s : Stream) (have : #[UInt8])
     : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
-  match readLine s have 4096 with
+  chunks cfg s have 0 [] 0
+
+fun chunks
+    (cfg : Config)
+    (s : Stream)
+    (buf : #[UInt8])
+    (at : Int)
+    (parts : [#[UInt8]])
+    (total : Int)
+    : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
+  match line s buf at at 1024 with
   | Err f -> Err f
-  | Ok (line, rest) ->
-      (match hexOf (S.trim (V.getOr "" (S.split ";" line) 0)) with
+  | Ok (sizeLine, buf1, at1) ->
+      (match hexOf (S.trim (V.getOr "" (S.split ";" sizeLine) 0)) with
        | None -> Err (Refuse 400 "a chunk's size is not a number")
        | Just size ->
-           if bytesLength body + size > cfg.maxBody then Err (Refuse 413 "the body is too large")
+           if total + size > cfg.maxBody then Err (Refuse 413 "the body is too large")
            else if size == 0 then
-             (match skipTrailer cfg s rest 0 with
+             (match trailer cfg s buf1 at1 0 with
               | Err f -> Err f
-              | Ok after -> Ok (body, after))
+              | Ok (buf2, at2) -> Ok (joinBytes parts, bytesSlice buf2 at2 (bytesLength buf2)))
            else
-             (match readExact s rest (size + 2) with
+             (match takeBytes s buf1 at1 (size + 2) with
               | Err f -> Err f
-              | Ok (chunk, after) ->
-                  readChunked cfg s after (bytesConcat body (bytesSlice chunk 0 size))))
+              | Ok (chunk, buf2, at2) ->
+                  if arrayGet chunk size != 13 or arrayGet chunk (size + 1) != 10 then
+                    Err (Refuse 400 "a chunk is not followed by a line end")
+                  else
+                    chunks
+                      cfg
+                      s
+                      buf2
+                      at2
+                      (V.pushBack parts (bytesSlice chunk 0 size))
+                      (total + size)))
 
-fun skipTrailer (cfg : Config) (s : Stream) (have : #[UInt8]) (seen : Int)
-    : Result Failure #[UInt8] ! { Net | e } =
-  match readLine s have 4096 with
+-- The trailer's lines, to the blank one that ends it, and where the reader
+-- is then.
+fun trailer (cfg : Config) (s : Stream) (buf : #[UInt8]) (at : Int) (seen : Int)
+    : Result Failure (#[UInt8], Int) ! { Net | e } =
+  match line s buf at at 4096 with
   | Err f -> Err f
-  | Ok (line, rest) ->
-      if line == "" then Ok rest
+  | Ok (l, buf1, at1) ->
+      if l == "" then Ok (buf1, at1)
       else if seen > cfg.maxHead then Err (Refuse 431 "the trailer is too large")
-      else skipTrailer cfg s rest (seen + S.byteLength line)
+      else trailer cfg s buf1 at1 (seen + S.byteLength l)
 
 -- A hexadecimal size, of at most fifteen digits.
 fun hexOf (t : String) : Maybe Int =
@@ -298,7 +363,7 @@ fun framingOf (cfg : Config) (headers : [(String, String)]) : Result Failure Fra
 -- be kept for another.
 fun readRequest (cfg : Config) (s : Stream) (peer : String) (have : #[UInt8])
     : Result Failure (Request, #[UInt8], Bool) ! { Net | e } =
-  match readHead cfg s have 0 with
+  match readHead cfg s have with
   | Err f -> Err f
   | Ok (head, rest) ->
       (let lines = S.split "\r\n" (S.fromBytes head) in
@@ -362,8 +427,11 @@ fun bodyOf (cfg : Config) (s : Stream) (framing : Framing) (rest : #[UInt8])
     : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
   match framing with
   | NoBody -> Ok (bytesEmpty, rest)
-  | Length n -> readExact s rest n
-  | Chunks -> readChunked cfg s rest bytesEmpty
+  | Length n ->
+      (match takeBytes s rest 0 n with
+       | Err f -> Err f
+       | Ok (body, buf, at) -> Ok (body, bytesSlice buf at (bytesLength buf)))
+  | Chunks -> readChunked cfg s rest
 
 -- --- writing a response ------------------------------------------------------
 

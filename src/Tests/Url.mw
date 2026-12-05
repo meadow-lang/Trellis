@@ -1,6 +1,7 @@
 -- Percent-escapes, pairs and segments.
 
 use Std.Test (assertEq)
+use Std.String as S
 use Trellis.Url (decodeSegment, decodeQuery, encode, pairs, segments)
 
 @test fun escapesAreDecodedAndAPlusIsASpaceOnlyInAQuery () =
@@ -28,3 +29,8 @@ use Trellis.Url (decodeSegment, decodeQuery, encode, pairs, segments)
   let a = assertEq (segments "/") [] "the root" in
   let b = assertEq (segments "/a/b") ["a", "b"] "two" in
   assertEq (segments "/a/") ["a", ""] "a trailing slash"
+
+@test fun aLongRunOfEscapesIsDecodedInOnePass () =
+  let s = S.repeat "%41+" 200000 in
+  let a = assertEq (S.byteLength (decodeQuery s)) 400000 "decoded" in
+  assertEq (S.byteLength (encode (S.repeat " " 200000))) 600000 "encoded"

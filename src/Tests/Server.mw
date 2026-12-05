@@ -206,3 +206,36 @@ fun boom (r : Request) : Response = text 200 (show (100 / M.unwrapOr 0 (S.toInt 
      let c =
        assertEq (M.map (\(r : Http.Response) -> r.status) (okOf (get p "/0"))) (Just 500) "again"
      in assertEq (M.map Http.bodyText (okOf (get p "/5"))) (Just "20") "and the next"))
+
+def roomy : Config = { defaults | maxBody = 200000, maxHead = 1024, timeout = 5000 }
+
+fun sized (r : Request) : Response = text 200 "${r.method} ${r.path} ${show (bytesLength r.body)}"
+
+@test fun aBodyOfManyReadsIsWhole () =
+  withServer roomy sized (\p ->
+    (let big = S.repeat "0123456789" 15000 in
+     match Http.request "POST" "http://127.0.0.1:${show p}/big" [] (S.toBytes big) with
+     | Err why -> assertEq why "" "the request"
+     | Ok resp -> assertEq (Http.bodyText resp) "POST /big 150000" "every byte"))
+
+@test fun aBodyOfManySmallChunksIsReadInTime () =
+  withServer roomy sized (\p ->
+    (let raw =
+       "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n${S.repeat "1\r\nx\r\n" 30000}0\r\n\r\n"
+     in assertTrue (S.endsWith "POST /c 30000" (exchange p raw)) "thirty thousand chunks"))
+
+@test fun aChunkMustEndWithALineEnd () =
+  withServer small echo (\p ->
+    (let raw = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXY0\r\n\r\n" in
+     assertEq (statusOf (exchange p raw)) "HTTP/1.1 400" "400"))
+
+@test fun pipelinedRequestsAreEachAnswered () =
+  withServer small echo (\p ->
+    (let answer =
+       exchange
+         p
+         "POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nabcPOST /b HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nde\r\n0\r\n\r\nGET /c HTTP/1.1\r\nConnection: close\r\n\r\n"
+     in
+     let a = assertTrue (S.contains "POST /a  abc" answer) "a length" in
+     let b = assertTrue (S.contains "POST /b  de" answer) "chunked" in
+     assertTrue (S.endsWith "GET /c  " answer) "and the last"))

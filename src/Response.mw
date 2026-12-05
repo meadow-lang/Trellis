@@ -171,19 +171,10 @@ use Trellis.Url as Url
     ]
   in S.join "; " parts
 
--- An attribute's value with `;`, `%`, spaces and control characters escaped.
-fun attribute (s : String) : String = S.fromBytes (attributeFrom (S.toBytes s) 0 bytesEmpty)
-
-fun attributeFrom (b : #[UInt8]) (i : Int) (out : #[UInt8]) : #[UInt8] =
-  if i >= bytesLength b then out
-  else
-    (let n = toInt (arrayGet b i) in
-     if n <= 32 or n == 127 or n == 59 or n == 37 or n == 44 then
-       attributeFrom
-         b
-         (i + 1)
-         (bytesConcat out (S.toBytes (Url.encode (S.fromBytes #[arrayGet b i]))))
-     else attributeFrom b (i + 1) (bytesPush out n))
+-- An attribute's value with `;`, `,`, `%`, spaces and control characters
+-- escaped.
+fun attribute (s : String) : String =
+  Url.escapeExcept (\n -> n > 32 and n != 127 and n != 59 and n != 37 and n != 44) s
 
 -- `r`, setting `c`.
 @pub fun setCookie (c : Cookie) (r : Response) : Response =

@@ -1,0 +1,26 @@
+-- Trellis.Buffer: bytes made in one pass.
+--
+-- Growing an array a byte or a piece at a time copies it each time, which is
+-- quadratic: a megabyte of body sent a byte at a time, or a megabyte of
+-- percent-escapes, would take minutes. What a client controls is built here
+-- instead, in an array written in place (`Std.St`), or from pieces joined
+-- once at the end.
+
+use Std.St as St
+use Std.Collections.Vector as V
+
+-- `parts`, one after another, in one allocation.
+@pub(pkg) fun joinBytes (parts : [#[UInt8]]) : #[UInt8] =
+  let total = V.foldl (\n p -> n + bytesLength p) 0 parts in
+  if V.len parts == 1 then V.getOr bytesEmpty parts 0
+  else
+    runSt (\() ->
+      let out = St.newArray total (toUInt8 0) in
+      let u = V.foldl (\at p -> copyInto out p 0 at) 0 parts in
+      St.freeze out)
+
+fun copyInto out p i at =
+  if i >= bytesLength p then at
+  else
+    let u = St.set out at (arrayGet p i) in
+    copyInto out p (i + 1) (at + 1)

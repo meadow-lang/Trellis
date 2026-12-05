@@ -35,6 +35,7 @@
 -- Everything is re-exported here, so `use Trellis` is all most programs need.
 
 mod Url
+mod Buffer
 mod Request
 mod Response
 mod Halt

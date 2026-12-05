@@ -1,0 +1,175 @@
+-- Notes: a small JSON API, and a page that uses it, on Trellis.
+--
+--   cd examples/Notes
+--   meadow run            -- then open http://127.0.0.1:8080/
+--
+--   GET    /api/notes            every note
+--   POST   /api/notes            {"text": "..."}, a new note
+--   GET    /api/notes/:id        one
+--   DELETE /api/notes/:id        gone
+--   GET    /api/stats            how many requests have been answered
+--   GET    /...                  the files in `public/`
+--
+-- What it shows: the handlers name an effect of the application's own,
+-- `Store`, and know nothing of where notes are kept; `withStore` answers it
+-- from a `TVar`, which every connection's thread shares. A second `TVar`
+-- counts requests, from a middleware written here. `PORT` says where to
+-- listen.
+
+use Trellis
+use Std.Json as J
+use Std.Json (Json)
+use Std.Stm (TVar, newTVarIO, atomically, readTVar, writeTVar)
+use Std.Collections.Vector as V
+use Std.String as S
+use Std.Maybe as M
+
+-- --- the store -----------------------------------------------------------------
+
+record Note = {
+  id : Int,
+  words : String
+}
+
+record Db = {
+  next : Int,
+  notes : [Note]
+}
+
+-- Where notes are kept, as the handlers see it.
+effect Store {
+  allNotes : () -> [Note],
+  addNote : String -> Note,
+  findNote : Int -> Maybe Note,
+  removeNote : Int -> Bool,
+}
+
+-- `h`, its `Store` answered from `db`, each operation one transaction.
+fun withStore (db : TVar Db) (h : Request -> Response ! { Store, Thread | e })
+    : Request -> Response ! { Thread | e } =
+  \(req : Request) ->
+    handle h req with {
+      allNotes u k -> k (atomically (\() -> (readTVar db).notes)),
+      addNote words k -> k (atomically (\() -> adding db words)),
+      findNote id k ->
+        k (atomically (\() -> V.find (\(n : Note) -> n.id == id) (readTVar db).notes)),
+      removeNote id k -> k (atomically (\() -> removing db id)),
+    }
+
+fun adding (db : TVar Db) (words : String) : Note ! { Stm | e } =
+  let d = readTVar db in
+  let note = Note { id = d.next, words } in
+  let u = writeTVar db (Db { next = d.next + 1, notes = V.pushBack d.notes note }) in
+  note
+
+fun removing (db : TVar Db) (id : Int) : Bool ! { Stm | e } =
+  let d = readTVar db in
+  let kept = V.filter (\(n : Note) -> n.id != id) d.notes in
+  let u = writeTVar db { d | notes = kept } in
+  V.len kept != V.len d.notes
+
+use Std.Stm (Stm)
+
+-- --- the handlers --------------------------------------------------------------
+
+fun noteJson (n : Note) : Json = J.jObject [("id", J.jInt n.id), ("text", J.jString n.words)]
+
+fun list (r : Request) : Response ! { Store | e } =
+  json 200 (J.jArray (V.map noteJson (allNotes ())))
+
+fun create (r : Request) : Response ! { Store, Halt | e } =
+  let body = needOk (\why -> jsonError 400 why) (jsonBody r) in
+  let words =
+    need (jsonError 422 "expected {\"text\": \"...\"}") (M.andThen J.asString (J.get "text" body))
+  in if S.isEmpty (S.trim words) then jsonError 422 "a note needs some text"
+     else
+       (let note = addNote words in
+        json 201 (noteJson note) |> setHeader "Location" "/api/notes/${show note.id}")
+
+fun one (r : Request) : Response ! { Store, Halt | e } =
+  let id = need (jsonError 400 "no id") (paramInt "id" r) in
+  match findNote id with
+  | Just n -> json 200 (noteJson n)
+  | None -> jsonError 404 "no note ${show id}"
+
+fun remove (r : Request) : Response ! { Store, Halt | e } =
+  let id = need (jsonError 400 "no id") (paramInt "id" r) in
+  if removeNote id then status 204 else jsonError 404 "no note ${show id}"
+
+-- --- counting requests ---------------------------------------------------------
+
+-- `h`, each request counted in `hits`.
+fun counting (hits : TVar Int) (h : Request -> Response ! { Thread | e })
+    : Request -> Response ! { Thread | e } =
+  \(req : Request) -> (let u = atomically (\() -> writeTVar hits (readTVar hits + 1)) in h req)
+
+fun stats (hits : TVar Int) : Response ! { Thread | e } =
+  json 200 (J.jObject [("requests", J.jInt (atomically (\() -> readTVar hits)))])
+
+-- --- the application -----------------------------------------------------------
+
+-- Everything but the server: what the tests below call without a socket.
+fun app (db : TVar Db) (hits : TVar Int) (public : String) : Request -> Response ! Eff =
+  router [
+    group "/api" [
+      get "/notes" list,
+      post "/notes" create,
+      get "/notes/:id:int" one,
+      delete "/notes/:id:int" remove,
+      get "/stats" (\(r : Request) -> stats hits)
+    ],
+    get "/*" (serveDir public)
+  ]
+    |> withStore db
+    |> counting hits
+    |> recover
+    |> cors corsDefaults
+    |> securityHeaders
+    |> timing
+    |> logRequests
+
+fun main () : () ! Eff =
+  let db = newTVarIO (Db { next = 1, notes = [] }) in
+  let hits = newTVarIO 0 in
+  let port = M.unwrapOr 8080 (M.andThen S.toInt (getEnv "PORT")) in
+  match serve { defaults | port = port } (app db hits "public") with
+  | Err why -> println "cannot serve: ${why}"
+  | Ok _ -> ()
+
+-- --- tests ---------------------------------------------------------------------
+
+use Std.Test (assertEq)
+use Std.Log as Log
+
+fun call (h : Request -> Response ! Eff) (r : Request) : (Int, String) ! Eff =
+  let resp = Log.silenced (\() -> h r) in
+  (resp.status, responseText resp)
+
+fun posting (body : String) : Request =
+  request "POST" "/api/notes"
+    |> withRequestHeader "Content-Type" "application/json"
+    |> withBody body
+
+@test fun notesAreAddedFoundAndRemoved () =
+  let h = app (newTVarIO (Db { next = 1, notes = [] })) (newTVarIO 0) "public" in
+  let a =
+    assertEq (call h (posting "{\"text\": \"milk\"}")) (201, "{\"id\":1,\"text\":\"milk\"}") "added"
+  in
+  let b =
+    assertEq (call h (request "GET" "/api/notes/1")) (200, "{\"id\":1,\"text\":\"milk\"}") "found"
+  in
+  let c = assertEq (call h (request "DELETE" "/api/notes/1")) (204, "") "removed" in
+  assertEq (call h (request "GET" "/api/notes")) (200, "[]") "none left"
+
+@test fun aBadNoteIsAnsweredWithWhy () =
+  let h = app (newTVarIO (Db { next = 1, notes = [] })) (newTVarIO 0) "public" in
+  let a = assertEq (fst (call h (posting "{\"text\": 5}"))) 422 "not text" in
+  let b = assertEq (fst (call h (posting "{"))) 400 "not JSON" in
+  assertEq (fst (call h (request "PUT" "/api/notes/1"))) 405 "no such method"
+
+@test fun requestsAreCounted () =
+  let hits = newTVarIO 0 in
+  let h = app (newTVarIO (Db { next = 1, notes = [] })) hits "public" in
+  let a = call h (request "GET" "/api/notes") in
+  let b = call h (request "GET" "/api/notes") in
+  assertEq (call h (request "GET" "/api/stats")) (200, "{\"requests\":3}") "three"

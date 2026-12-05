@@ -1,0 +1,97 @@
+-- Trellis.Url: percent-escapes, `a=1&b=2` pairs, and a path's segments.
+--
+-- A request's path and query arrive as they were written, escapes and all.
+-- What a handler is given -- a capture, a query parameter, a form field -- is
+-- decoded: `%20` is a space, and in a query or a form so is `+`. A `%` not
+-- followed by two hexadecimal digits is not an escape, and is kept as it was.
+
+use Std.String as S
+use Std.Collections.Vector as V
+
+-- --- decoding ----------------------------------------------------------------
+
+-- `s` with its percent-escapes decoded, and `+` as a space where `plus`.
+@pub fun decode (plus : Bool) (s : String) : String =
+  let b = S.toBytes s in
+  S.fromBytes (decodeFrom b 0 plus bytesEmpty)
+
+-- A path segment, decoded: `+` stays `+` there.
+@pub fun decodeSegment (s : String) : String = decode False s
+
+-- A query or form value, decoded: `+` is a space there.
+@pub fun decodeQuery (s : String) : String = decode True s
+
+fun decodeFrom (b : #[UInt8]) (i : Int) (plus : Bool) (out : #[UInt8]) : #[UInt8] =
+  if i >= bytesLength b then out
+  else
+    (let c = arrayGet b i in
+     if c == 37 and i + 2 < bytesLength b then
+       (let hi = hexValue (arrayGet b (i + 1)) in
+        let lo = hexValue (arrayGet b (i + 2)) in
+        if hi >= 0 and lo >= 0 then decodeFrom b (i + 3) plus (bytesPush out (hi * 16 + lo))
+        else decodeFrom b (i + 1) plus (bytesPush out c))
+     else if plus and c == 43 then decodeFrom b (i + 1) plus (bytesPush out 32)
+     else decodeFrom b (i + 1) plus (bytesPush out c))
+
+-- What a hexadecimal digit is worth, or -1.
+fun hexValue (c : UInt8) : Int =
+  let n = toInt c in
+  if n >= 48 and n <= 57 then n - 48
+  else if n >= 65 and n <= 70 then n - 55
+  else if n >= 97 and n <= 102 then n - 87
+  else 0 - 1
+
+-- --- encoding ----------------------------------------------------------------
+
+-- `s` with every byte but the unreserved ones -- letters, digits and
+-- `- . _ ~` -- written as `%XX`. What `decode` reads back to `s`.
+@pub fun encode (s : String) : String = S.fromBytes (encodeFrom (S.toBytes s) 0 bytesEmpty)
+
+fun encodeFrom (b : #[UInt8]) (i : Int) (out : #[UInt8]) : #[UInt8] =
+  if i >= bytesLength b then out
+  else
+    (let c = arrayGet b i in
+     if unreserved (toInt c) then encodeFrom b (i + 1) (bytesPush out c)
+     else
+       (let n = toInt c in
+        let o = bytesPush (bytesPush (bytesPush out 37) (hexDigit (n / 16))) (hexDigit (n % 16)) in
+        encodeFrom b (i + 1) o))
+
+fun unreserved (n : Int) : Bool =
+  (n >= 48 and n <= 57)
+    or (n >= 65 and n <= 90)
+    or (n >= 97 and n <= 122)
+    or n == 45
+    or n == 46
+    or n == 95
+    or n == 126
+
+fun hexDigit (n : Int) : UInt8 = stringByteAt "0123456789ABCDEF" n
+
+-- --- pairs -------------------------------------------------------------------
+
+-- `a=1&b=x+y&c` as `[("a", "1"), ("b", "x y"), ("c", "")]`: what a query
+-- string or a form body says, decoded, in order, repeats and all.
+@pub fun pairs (s : String) : [(String, String)] =
+  V.concatMap
+    (\part ->
+      if S.isEmpty part then []
+      else
+        (match S.indexOf "=" part with
+         | Just i -> [(decodeQuery (S.take part i), decodeQuery (S.drop part (i + 1)))]
+         | None -> [(decodeQuery part, "")]))
+    (S.split "&" s)
+
+-- The value of the first pair named `name`.
+@pub fun lookup (name : String) (ps : [(String, String)]) : Maybe String =
+  match V.find (\p -> fst p == name) ps with
+  | Just (_, v) -> Just v
+  | None -> None
+
+-- --- paths -------------------------------------------------------------------
+
+-- A path's segments, undecoded: `/` is none, `/a/b` is `["a", "b"]`, and a
+-- trailing slash is an empty last segment, `/a/` being `["a", ""]`.
+@pub fun segments (path : String) : [String] =
+  let p = if S.startsWith "/" path then S.drop path 1 else path in
+  if S.isEmpty p then [] else S.split "/" p

@@ -1,0 +1,210 @@
+-- Trellis.Router: which handler answers a request, by its method and path.
+--
+--   router [
+--     get "/" home,
+--     get "/users/:id:int" showUser,
+--     post "/users" addUser,
+--     group "/api" [get "/health" health, delete "/items/:name" dropItem],
+--     get "/static/*" (serveDir "public")
+--   ]
+--
+-- A pattern is `/`-separated segments, each one of:
+--
+-- - a word, which the segment has to be, after its escapes are decoded;
+-- - `:name`, which captures any one segment as `name`, decoded;
+-- - `:name:int`, which captures a segment only if it is a whole number;
+-- - `*`, last, which captures the rest of the path -- none of it, one
+--   segment or many -- as `*`; `*name` captures it as `name`.
+--
+-- A trailing slash is a segment of its own (an empty one): `/a/` is not `/a`.
+--
+-- Routes are tried in order, and the first whose method and pattern both fit
+-- answers. Where a pattern fits but no method does, the answer is
+-- `405 Method Not Allowed`, with an `Allow` header naming the methods that
+-- would have; where no pattern fits, `404 Not Found`. A `GET` route answers
+-- `HEAD` too, with the headers it would have sent and no body.
+--
+-- A route's handler may `stop` (`Trellis.Halt`): the router handles `Halt`
+-- around each.
+
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Sort (sort)
+use Trellis.Url as Url
+use Trellis.Request (Request)
+use Trellis.Response (Response, Body, text, setHeader, responseHeader)
+use Trellis.Halt (Halt, halting)
+
+-- What a route made of a request: it did not fit, its path fitted but not its
+-- method (and these would have), or it answered.
+@pub data Outcome = Missed | Refused [String] | Answered Response
+
+use Outcome.*
+
+-- A pattern's segment.
+data Piece
+  = Word String
+  | Capture String
+  | IntCapture String
+  | Rest String
+
+use Piece.*
+
+fun piecesOf (pattern : String) : [Piece] =
+  V.map
+    (\s ->
+      if S.startsWith ":" s then
+        (if S.endsWith ":int" s and S.byteLength s > 5 then
+           IntCapture (S.slice s 1 (S.byteLength s - 4))
+         else Capture (S.drop s 1))
+      else if S.startsWith "*" s then Rest (if s == "*" then "*" else S.drop s 1)
+      else Word (Url.decodeSegment s))
+    (Url.segments pattern)
+
+-- `segs` against `pieces`: the captures, and the segments left over -- none,
+-- unless `prefix`, when a pattern may fit the start of the path.
+fun fit
+    (pieces : [Piece])
+    (segs : [String])
+    (i : Int)
+    (j : Int)
+    (got : [(String, String)])
+    (prefix : Bool)
+    : Maybe ([(String, String)], [String]) =
+  if i >= V.len pieces then (if j >= V.len segs or prefix then Just (got, V.drop segs j) else None)
+  else
+    (match V.getOr (Word "") pieces i with
+     | Rest name ->
+         Just (V.pushBack got (name, S.join "/" (V.map Url.decodeSegment (V.drop segs j))), [])
+     | piece ->
+         if j >= V.len segs then None
+         else
+           (let seg = Url.decodeSegment (V.getOr "" segs j) in
+            match piece with
+            | Word w -> if w == seg then fit pieces segs (i + 1) (j + 1) got prefix else None
+            | Capture name -> fit pieces segs (i + 1) (j + 1) (V.pushBack got (name, seg)) prefix
+            | IntCapture name ->
+                if wholeNumber seg then
+                  fit pieces segs (i + 1) (j + 1) (V.pushBack got (name, seg)) prefix
+                else None
+            | Rest _ -> None))
+
+fun wholeNumber (s : String) : Bool =
+  let t = if S.startsWith "-" s then S.drop s 1 else s in
+  not (S.isEmpty t)
+    and S.byteLength t <= 18
+    and V.all (\b -> S.isDigitByte b) (V.fromArray (S.toBytes t))
+
+-- --- routes ------------------------------------------------------------------
+
+-- A route for requests of `method` whose path fits `pattern`. `get`, `post`
+-- and the rest are this with the method named. A route is a function of the
+-- request and the path's segments not yet matched, which `router` and `group`
+-- give it.
+@pub fun route (method : String) (pattern : String) (h : Request -> Response ! { Halt | e })
+    : Request -> [String] -> Outcome ! e =
+  let pieces = piecesOf pattern in
+  \(req : Request) (segs : [String]) ->
+    match fit pieces segs 0 0 [] False with
+    | None -> Missed
+    | Just (got, _) ->
+        if req.method == method then Answered (halting h { req | params = V.append req.params got })
+        else if method == "GET" and req.method == "HEAD" then
+          Answered (headOf (halting h { req | params = V.append req.params got }))
+        else if method == "GET" then Refused ["GET", "HEAD"]
+        else Refused [method]
+
+-- A response to `HEAD`: the headers `GET` would have sent, its length among
+-- them, and no body.
+fun headOf (r : Response) : Response =
+  match r.body with
+  | Body.Fixed b ->
+      (let sized =
+         (match responseHeader "Content-Length" r with
+          | Just _ -> r
+          | None -> setHeader "Content-Length" (show (bytesLength b)) r)
+       in { sized | body = Body.Fixed bytesEmpty })
+  -- A stream's length is not known; the server sends none of it to `HEAD`.
+  | Body.Chunked _ -> r
+
+@pub fun get (pattern : String) (h : Request -> Response ! { Halt | e })
+    : Request -> [String] -> Outcome ! e =
+  route "GET" pattern h
+
+@pub fun post (pattern : String) (h : Request -> Response ! { Halt | e })
+    : Request -> [String] -> Outcome ! e =
+  route "POST" pattern h
+
+@pub fun put (pattern : String) (h : Request -> Response ! { Halt | e })
+    : Request -> [String] -> Outcome ! e =
+  route "PUT" pattern h
+
+@pub fun patch (pattern : String) (h : Request -> Response ! { Halt | e })
+    : Request -> [String] -> Outcome ! e =
+  route "PATCH" pattern h
+
+@pub fun delete (pattern : String) (h : Request -> Response ! { Halt | e })
+    : Request -> [String] -> Outcome ! e =
+  route "DELETE" pattern h
+
+@pub fun options (pattern : String) (h : Request -> Response ! { Halt | e })
+    : Request -> [String] -> Outcome ! e =
+  route "OPTIONS" pattern h
+
+-- A route for any method.
+@pub fun anyMethod (pattern : String) (h : Request -> Response ! { Halt | e })
+    : Request -> [String] -> Outcome ! e =
+  let pieces = piecesOf pattern in
+  \(req : Request) (segs : [String]) ->
+    match fit pieces segs 0 0 [] False with
+    | None -> Missed
+    | Just (got, _) -> Answered (halting h { req | params = V.append req.params got })
+
+-- `routes` under `prefix`: `group "/api" [get "/health" h]` answers
+-- `GET /api/health`. The prefix may capture, as a pattern does.
+@pub fun group (prefix : String) (routes : [Request -> [String] -> Outcome ! e])
+    : Request -> [String] -> Outcome ! e =
+  let pieces = piecesOf prefix in
+  \(req : Request) (segs : [String]) ->
+    match fit pieces segs 0 0 [] True with
+    | None -> Missed
+    | Just (got, rest) -> firstOf routes { req | params = V.append req.params got } rest 0 []
+
+-- The first of `routes` to answer; else the methods any refused for, if any
+-- did; else missed. A route after the one that answers is not tried.
+fun firstOf
+    (routes : [Request -> [String] -> Outcome ! e])
+    (req : Request)
+    (segs : [String])
+    (i : Int)
+    (allowed : [String])
+    : Outcome ! e =
+  match V.get routes i with
+  | None -> if V.isEmpty allowed then Missed else Refused allowed
+  | Just r ->
+      (match r req segs with
+       | Answered resp -> Answered resp
+       | Refused ms -> firstOf routes req segs (i + 1) (V.append allowed ms)
+       | Missed -> firstOf routes req segs (i + 1) allowed)
+
+-- --- the router --------------------------------------------------------------
+
+-- A handler answering by `routes`: `404` where none fits, `405` where one
+-- fits but not for this method.
+@pub fun router (routes : [Request -> [String] -> Outcome ! e]) : Request -> Response ! e =
+  routerOr (\(req : Request) -> text 404 "not found\n") routes
+
+-- The same, with `notFound` answering what no route fits.
+@pub fun routerOr
+    (notFound : Request -> Response ! e)
+    (routes : [Request -> [String] -> Outcome ! e])
+    : Request -> Response ! e =
+  \(req : Request) ->
+    match firstOf routes req (Url.segments req.path) 0 [] with
+    | Answered resp -> resp
+    | Refused ms -> setHeader "Allow" (allowHeader ms) (text 405 "method not allowed\n")
+    | Missed -> notFound req
+
+-- The methods, each once, in order.
+fun allowHeader (ms : [String]) : String =
+  S.join ", " (V.foldl (\acc m -> if V.elem m acc then acc else V.pushBack acc m) [] (sort ms))

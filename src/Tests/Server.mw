@@ -1,0 +1,208 @@
+-- The server, over real sockets on 127.0.0.1: what it answers, and what it
+-- refuses.
+
+use Std.Test (assertEq, assertTrue, assertFalse)
+use Std.Net as Net
+use Std.Http as Http
+use Std.Thread as Thread
+use Std.Json as J
+use Std.String as S
+use Std.Maybe as M
+use Std.Log as Log
+use Trellis.Request
+use Trellis.Response
+use Trellis.Router
+use Trellis.Server (Config, defaults, serveOn)
+use Trellis.Middleware (isolate)
+
+-- `act` of the port a server of `h` listens on, the server stopped after.
+fun withServer (cfg : Config) (h : Request -> Response ! Eff) (act : Int -> a ! Eff) : a ! Eff =
+  match Net.listen "127.0.0.1" 0 with
+  | Err why -> act 0
+  | Ok l ->
+      (let p = (match Net.port l with | Ok p -> p | Err _ -> 0) in
+       let t = Thread.spawn (\() -> Log.silenced (\() -> serveOn cfg l h)) in
+       let r = act p in
+       let x = Net.closeListener l in
+       let y = Thread.await t in
+       r)
+
+-- `raw` sent as it is, and everything the server answers until it closes.
+fun exchange (port : Int) (raw : String) : String ! Eff =
+  match Net.connect "127.0.0.1" port with
+  | Err why -> "cannot connect: ${why}"
+  | Ok c ->
+      (let w = Net.writeText c raw in
+       let got = readAll c bytesEmpty in
+       let x = Net.close c in
+       S.fromBytes got)
+
+fun readAll (c : Net.Stream) (have : #[UInt8]) : #[UInt8] ! Eff =
+  match Net.read c 65536 with
+  | Err _ -> have
+  | Ok more -> if bytesLength more == 0 then have else readAll c (bytesConcat have more)
+
+fun statusOf (raw : String) : String = S.take raw 12
+
+fun get (port : Int) (path : String) : Result String Http.Response ! Eff =
+  Http.get "http://127.0.0.1:${show port}${path}"
+
+def small : Config = { defaults | maxBody = 64, maxHead = 1024, timeout = 5000 }
+
+fun echo (r : Request) : Response =
+  text 200 "${r.method} ${r.path} ${r.query} ${bodyText r}" |> withHeader "X-Remote" r.remote
+
+@test fun aRequestIsAnswered () =
+  withServer small echo (\p ->
+    match Http.request "POST" "http://127.0.0.1:${show p}/a%20b?x=1" [] (S.toBytes "hello") with
+    | Err why -> assertEq why "" "the request"
+    | Ok resp ->
+        (let a = assertEq resp.status 200 "200" in
+         let b = assertEq (Http.bodyText resp) "POST /a%20b x=1 hello" "the body" in
+         assertTrue
+           (S.startsWith "127.0.0.1" (M.unwrapOr "" (Http.header "x-remote" resp.headers)))
+           "the client's address"))
+
+@test fun aJsonApiAnswersJson () =
+  let app =
+    router
+      [post "/echo" (\(r : Request) ->
+         match jsonBody r with
+         | Ok v -> json 200 (J.jObject [("got", v)])
+         | Err why -> jsonError 400 why)]
+  in withServer small app (\p ->
+       (let good = Http.post "http://127.0.0.1:${show p}/echo" "application/json" "[1,2]" in
+        let bad = Http.post "http://127.0.0.1:${show p}/echo" "application/json" "[1," in
+        let a =
+          assertEq
+            (M.map (\(r : Http.Response) -> (r.status, Http.bodyText r)) (okOf good))
+            (Just (200, "{\"got\":[1,2]}"))
+            "parsed"
+        in assertEq (M.map (\(r : Http.Response) -> r.status) (okOf bad)) (Just 400) "not JSON"))
+
+fun okOf (r : Result String a) : Maybe a = match r with | Ok x -> Just x | Err _ -> None
+
+@test fun aLengthOverTheLimitIs413WithoutReadingIt () =
+  withServer small echo (\p ->
+    (let big = S.repeat "x" 1000 in
+     match Http.request "POST" "http://127.0.0.1:${show p}/" [] (S.toBytes big) with
+     | Err why -> assertEq why "" "the request"
+     | Ok resp -> assertEq resp.status 413 "413"))
+
+@test fun aChunkedBodyOverTheLimitIs413 () =
+  withServer small echo (\p ->
+    (let chunk = S.repeat "y" 40 in
+     let raw =
+       "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n28\r\n${chunk}\r\n28\r\n${chunk}\r\n0\r\n\r\n"
+     in
+     let under =
+       "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+     in
+     let a = assertEq (statusOf (exchange p raw)) "HTTP/1.1 413" "over" in
+     let answer = exchange p under in
+     let b = assertEq (statusOf answer) "HTTP/1.1 200" "under" in
+     assertTrue (S.endsWith "POST /  hello world" answer) answer))
+
+@test fun anAmbiguousLengthIsRefused () =
+  withServer small echo (\p ->
+    (let both =
+       "POST / HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+     in
+     let two = "POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd" in
+     let word = "POST / HTTP/1.1\r\nContent-Length: three\r\n\r\nabc" in
+     let sign = "POST / HTTP/1.1\r\nContent-Length: +3\r\n\r\nabc" in
+     let gzip = "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n" in
+     let spaced = "GET / HTTP/1.1\r\nHost : x\r\n\r\n" in
+     let folded = "GET / HTTP/1.1\r\nX-A: 1\r\n  folded\r\n\r\n" in
+     let a = assertEq (statusOf (exchange p both)) "HTTP/1.1 400" "both" in
+     let b = assertEq (statusOf (exchange p two)) "HTTP/1.1 400" "two lengths" in
+     let c = assertEq (statusOf (exchange p word)) "HTTP/1.1 400" "not digits" in
+     let d = assertEq (statusOf (exchange p sign)) "HTTP/1.1 400" "a sign" in
+     let e = assertEq (statusOf (exchange p gzip)) "HTTP/1.1 501" "not chunked" in
+     let f = assertEq (statusOf (exchange p spaced)) "HTTP/1.1 400" "a space before the colon" in
+     assertEq (statusOf (exchange p folded)) "HTTP/1.1 400" "folded"))
+
+@test fun aHeadTooLargeIs431 () =
+  withServer small echo (\p ->
+    (let raw = "GET / HTTP/1.1\r\nX-Big: ${S.repeat "z" 2000}\r\n\r\n" in
+     assertEq (statusOf (exchange p raw)) "HTTP/1.1 431" "431"))
+
+@test fun aHeaderWithALineBreakIsNeverSent () =
+  let evil (r : Request) =
+    text 200 "fine" |> withHeader "X-Name" (M.unwrapOr "" (queryParam "name" r))
+  in withServer small evil (\p ->
+       (let answer =
+          exchange p "GET /?name=a%0D%0ASet-Cookie:%20evil=1 HTTP/1.1\r\nConnection: close\r\n\r\n"
+        in
+        let a = assertEq (statusOf answer) "HTTP/1.1 500" "refused" in
+        let b = assertFalse (S.contains "evil" answer) "not sent" in
+        assertFalse (S.contains "fine" answer) "nor the body"))
+
+@test fun headSendsTheLengthAndNoBody () =
+  let app = router [get "/" (\(r : Request) -> text 200 "twelve bytes")] in
+  withServer small app (\p ->
+    (let answer = exchange p "HEAD / HTTP/1.1\r\nConnection: close\r\n\r\n" in
+     let a = assertEq (statusOf answer) "HTTP/1.1 200" "200" in
+     let b = assertTrue (S.contains "Content-Length: 12\r\n" answer) answer in
+     assertTrue (S.endsWith "\r\n\r\n" answer) "nothing after the head"))
+
+@test fun aConnectionIsKeptForTheNextRequest () =
+  withServer small echo (\p ->
+    (let answer =
+       exchange p "GET /one HTTP/1.1\r\n\r\nGET /two HTTP/1.1\r\nConnection: close\r\n\r\n"
+     in
+     let a = assertTrue (S.contains "GET /one " answer) "the first" in
+     let b = assertTrue (S.contains "GET /two " answer) "the second" in
+     assertTrue (S.contains "Connection: keep-alive" answer) "kept"))
+
+@test fun aStreamIsSentInChunks () =
+  let app (r : Request) =
+    (let left = Thread.newChannel () in
+     let u = Thread.send left 3 in
+     stream 200 "text/plain" (\() ->
+       (let n = Thread.receive left in
+        if n == 0 then None
+        else (let v = Thread.send left (n - 1) in Just (S.toBytes "${show n} ")))))
+  in withServer small app (\p ->
+       (let a = assertEq (M.map Http.bodyText (okOf (get p "/"))) (Just "3 2 1 ") "joined" in
+        let raw = exchange p "GET / HTTP/1.1\r\nConnection: close\r\n\r\n" in
+        let b = assertTrue (S.contains "Transfer-Encoding: chunked" raw) "chunked" in
+        let head = exchange p "HEAD / HTTP/1.1\r\nConnection: close\r\n\r\n" in
+        let c = assertEq (statusOf head) "HTTP/1.1 200" "HEAD of a stream" in
+        assertTrue (S.endsWith "\r\n\r\n" head and not (S.contains "3 " head)) head))
+
+@test fun aClientThatAsksToContinueIsTold () =
+  withServer small echo (\p ->
+    (let answer =
+       exchange
+         p
+         "POST /c HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+     in
+     let a = assertTrue (S.startsWith "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200" answer) answer in
+     assertTrue (S.endsWith "POST /c  hi" answer) "the body"))
+
+@test fun theServersFramingHeadersWin () =
+  let liar (r : Request) = text 200 "abc" |> withHeader "Content-Length" "1" in
+  withServer small liar (\p ->
+    (let answer = exchange p "GET / HTTP/1.1\r\nConnection: close\r\n\r\n" in
+     let a = assertTrue (S.contains "Content-Length: 3\r\n" answer) "the real length" in
+     assertFalse (S.contains "Content-Length: 1\r\n" answer) "not the handler's"))
+
+@test fun aBadRequestLineIs400 () =
+  withServer small echo (\p ->
+    (let a = assertEq (statusOf (exchange p "GET\r\n\r\n")) "HTTP/1.1 400" "one word" in
+     let b =
+       assertEq (statusOf (exchange p "GET http://x/ HTTP/1.1\r\n\r\n")) "HTTP/1.1 400" "not a path"
+     in assertEq (statusOf (exchange p "GET / HTTP/2.0\r\n\r\n")) "HTTP/1.1 505" "a version"))
+
+fun boom (r : Request) : Response = text 200 (show (100 / M.unwrapOr 0 (S.toInt (S.drop r.path 1))))
+
+@test fun aFailingHandlerIsA500AndTheServerGoesOn () =
+  withServer small (isolate boom) (\p ->
+    (let a =
+       assertEq (M.map (\(r : Http.Response) -> r.status) (okOf (get p "/0"))) (Just 500) "failed"
+     in
+     let b = assertEq (M.map Http.bodyText (okOf (get p "/4"))) (Just "25") "the next" in
+     let c =
+       assertEq (M.map (\(r : Http.Response) -> r.status) (okOf (get p "/0"))) (Just 500) "again"
+     in assertEq (M.map Http.bodyText (okOf (get p "/5"))) (Just "20") "and the next"))

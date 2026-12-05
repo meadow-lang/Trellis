@@ -1,0 +1,156 @@
+-- Trellis.Request: what a client asked, and the ways to read it.
+--
+--   param "id" r           -- a capture of the route, `/users/:id`, decoded
+--   queryParam "page" r    -- `?page=2`, decoded
+--   header "accept" r      -- whatever its case
+--   cookie "session" r
+--   jsonBody r             -- Ok of the JSON, or Err of why not
+--
+-- Every reader answers `Maybe` or `Result`, so a handler says what to do when
+-- something is not there; `Trellis.Halt`'s `need` and `needOk` turn that into
+-- an early answer.
+
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Json as J
+use Std.Json (Json)
+use Std.Http as Http
+use Trellis.Url as Url
+
+-- A request. `path` and `query` are as the client wrote them, escapes and
+-- all; `params` are the route's captures, decoded, and `remote` is the
+-- client's address, where the server knows it.
+@pub record Request = {
+  method : String,
+  path : String,
+  query : String,
+  headers : [(String, String)],
+  body : #[UInt8],
+  params : [(String, String)],
+  remote : String
+}
+
+-- A request for `method` of `target`, `/path?query`, with no headers and no
+-- body: what a test hands a handler, with `withBody` and `withRequestHeader`
+-- for the rest.
+@pub fun request (method : String) (target : String) : Request =
+  let (path, query) =
+    (match S.indexOf "?" target with
+     | Just i -> (S.take target i, S.drop target (i + 1))
+     | None -> (target, ""))
+  in Request { method, path, query, headers = [], body = bytesEmpty, params = [], remote = "" }
+
+@pub fun withBody (body : String) (r : Request) : Request = { r | body = S.toBytes body }
+
+@pub fun withRequestHeader (name : String) (value : String) (r : Request) : Request =
+  { r | headers = V.pushBack r.headers (name, value) }
+
+-- A `Std.Http` request as one of these.
+@pub fun fromHttp (r : Http.Request) : Request =
+  Request {
+    method = r.method,
+    path = r.path,
+    query = r.query,
+    headers = r.headers,
+    body = r.body,
+    params = [],
+    remote = ""
+  }
+
+-- --- the route's captures ----------------------------------------------------
+
+-- The capture called `name`: `/users/:id` captures `id`, and a trailing `*`
+-- captures `*`.
+@pub fun param (name : String) (r : Request) : Maybe String = Url.lookup name r.params
+
+-- The capture called `name`, if it is a whole number.
+@pub fun paramInt (name : String) (r : Request) : Maybe Int =
+  match param name r with | Just v -> S.toInt v | None -> None
+
+-- --- the query string --------------------------------------------------------
+
+-- Every `name=value` of the query, decoded, in order.
+@pub fun queryParams (r : Request) : [(String, String)] = Url.pairs r.query
+
+-- The first query parameter called `name`.
+@pub fun queryParam (name : String) (r : Request) : Maybe String = Url.lookup name (queryParams r)
+
+-- Every value of the query parameters called `name`: `?tag=a&tag=b`.
+@pub fun queryAll (name : String) (r : Request) : [String] =
+  V.map snd (V.filter (\p -> fst p == name) (queryParams r))
+
+-- --- headers -----------------------------------------------------------------
+
+-- The first header called `name`, whatever its case.
+@pub fun header (name : String) (r : Request) : Maybe String = Http.header name r.headers
+
+-- The media type the body is said to be, in small letters and without its
+-- parameters: `application/json` of `Application/JSON; charset=utf-8`.
+@pub fun contentType (r : Request) : String =
+  match header "Content-Type" r with
+  | Just v -> S.toLower (S.trim (V.getOr "" (S.split ";" v) 0))
+  | None -> ""
+
+-- --- cookies -----------------------------------------------------------------
+
+-- Every cookie the request carries, as `name=value` pairs, decoded.
+@pub fun cookies (r : Request) : [(String, String)] =
+  V.concatMap
+    (\h ->
+      if S.toLower (fst h) != "cookie" then []
+      else
+        V.concatMap
+          (\part ->
+            (let p = S.trim part in
+             match S.indexOf "=" p with
+             | Just i ->
+                 [(
+                   Url.decodeSegment (S.trim (S.take p i)),
+                   Url.decodeSegment (unquote (S.trim (S.drop p (i + 1))))
+                 )]
+             | None -> []))
+          (S.split ";" (snd h)))
+    r.headers
+
+-- A cookie's value may be written in double quotes.
+fun unquote (v : String) : String =
+  if S.byteLength v >= 2 and S.startsWith "\"" v and S.endsWith "\"" v then
+    S.slice v 1 (S.byteLength v - 1)
+  else v
+
+-- The first cookie called `name`.
+@pub fun cookie (name : String) (r : Request) : Maybe String = Url.lookup name (cookies r)
+
+-- --- the body ----------------------------------------------------------------
+
+@pub fun bodyText (r : Request) : String = S.fromBytes r.body
+
+-- The fields of a form sent `application/x-www-form-urlencoded`, decoded, in
+-- order. `Err` if the body is said to be something else.
+@pub fun form (r : Request) : Result String [(String, String)] =
+  let t = contentType r in
+  if t != "application/x-www-form-urlencoded" then
+    Err "expected a form (Content-Type: application/x-www-form-urlencoded), not `${shown t}`"
+  else Ok (Url.pairs (bodyText r))
+
+-- The first field of the form called `name`; `None` too if the body is not a
+-- form.
+@pub fun formField (name : String) (r : Request) : Maybe String =
+  match form r with
+  | Ok fields -> Url.lookup name fields
+  | Err _ -> None
+
+-- The body as JSON. `Err` says why not, in words a client can be shown: the
+-- body is said to be something else, it is empty, or where it stops being
+-- JSON. A type ending `+json` is JSON too.
+@pub fun jsonBody (r : Request) : Result String Json =
+  let t = contentType r in
+  if t != "application/json" and not (S.endsWith "+json" t) then
+    Err "expected JSON (Content-Type: application/json), not `${shown t}`"
+  else if bytesLength r.body == 0 then Err "expected JSON, but the body is empty"
+  else
+    (match J.parse (bodyText r) with
+     | Ok v -> Ok v
+     | Err why -> Err "the body is not JSON: ${why}")
+
+fun shown (t : String) : String = if S.isEmpty t then "nothing" else t

@@ -1,0 +1,10 @@
+-- The package's tests, a module for each of its own. Built by `meadow test`
+-- only.
+
+mod Url
+mod Request
+mod Response
+mod Router
+mod Middleware
+mod Static
+mod Server

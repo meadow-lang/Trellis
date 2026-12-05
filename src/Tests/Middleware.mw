@@ -1,0 +1,116 @@
+-- Middleware: failures, limits, logging, timing, security headers and CORS.
+
+use Std.Test (assertEq, assertTrue, assertFalse)
+use Std.Exn (raise)
+use Std.Log as Log
+use Std.Collections.Vector as V
+use Std.String as S
+use Std.Maybe as M
+use Trellis.Request
+use Trellis.Response
+use Trellis.Middleware
+
+@test fun whatIsRaisedIsA500ThatSaysNothingOfIt () =
+  let h = recover (\(r : Request) -> raise "the password is hunter2") in
+  let (resp, said) = Log.captured (\() -> h (request "GET" "/secret")) in
+  let a = assertEq (resp.status, responseText resp) (500, "internal server error\n") "500" in
+  let b = assertFalse (S.contains "hunter2" (responseText resp)) "not sent" in
+  assertTrue (V.any (\l -> S.contains "hunter2" (snd l)) said) "but logged"
+
+@test fun aHandlerThatDoesNotRaiseIsAnsweredAsItWas () =
+  let h = recover (\(r : Request) -> text 200 "fine") in
+  assertEq (responseText (Log.silenced (\() -> h (request "GET" "/")))) "fine" "fine"
+
+fun divide (r : Request) : Response =
+  let n = M.unwrapOr 0 (paramInt "n" r) in
+  text 200 (show (100 / n))
+
+@test fun aFailureNoHandlerCatchesIsA500WhenIsolated () =
+  let h = isolate (\(r : Request) -> divide r) in
+  let bad = Log.silenced (\() -> h { request "GET" "/" | params = [("n", "0")] }) in
+  let good = h { request "GET" "/" | params = [("n", "4")] } in
+  let a =
+    assertEq (bad.status, responseText bad) (500, "internal server error\n") "divided by zero"
+  in assertEq (good.status, responseText good) (200, "25") "answered"
+
+@test fun aBodyOverTheLimitIs413 () =
+  let h = limitBody 10 (\(r : Request) -> text 200 "taken") in
+  let a = assertEq (h (request "POST" "/" |> withBody "0123456789")).status 200 "at the limit" in
+  assertEq (h (request "POST" "/" |> withBody "0123456789a")).status 413 "over it"
+
+@test fun aRequestIsLoggedWithoutItsQueryOrItsLineBreaks () =
+  let h = logRequests (\(r : Request) -> text 201 "") in
+  let (resp, said) = Log.captured (\() -> h (request "GET" "/a\r\nforged?token=s3cret")) in
+  let line = M.unwrapOr "" (M.map snd (V.get said 0)) in
+  let a = assertTrue (S.startsWith "GET /a??forged 201 " line) line in
+  assertFalse (S.contains "s3cret" line) "no query"
+
+@test fun timingSaysHowLong () =
+  let h = timing (\(r : Request) -> text 200 "") in
+  let t = M.unwrapOr "" (responseHeader "Server-Timing" (h (request "GET" "/"))) in
+  assertTrue (S.startsWith "app;dur=" t and S.contains "." t) t
+
+@test fun securityHeadersAreAddedUnlessAlreadySaid () =
+  let h =
+    securityHeaders (\(r : Request) -> text 200 "" |> withHeader "Content-Security-Policy" "mine")
+  in
+  let resp = h (request "GET" "/") in
+  let a = assertEq (responseHeader "X-Content-Type-Options" resp) (Just "nosniff") "nosniff" in
+  let b = assertEq (responseHeader "X-Frame-Options" resp) (Just "DENY") "frames" in
+  let c = assertEq (responseHeader "Referrer-Policy" resp) (Just "no-referrer") "referrer" in
+  assertEq
+    (V.map snd (V.filter (\x -> fst x == "Content-Security-Policy") resp.headers))
+    ["mine"]
+    "the handler's own policy, once"
+
+fun app (r : Request) : Response = text 200 "data"
+
+fun fromOrigin (origin : String) (r : Request) : Request = withRequestHeader "Origin" origin r
+
+fun preflight (origin : String) : Request =
+  request "OPTIONS" "/data"
+    |> fromOrigin origin
+    |> withRequestHeader "Access-Control-Request-Method" "PUT"
+
+@test fun corsAnswersAPreflightFromAnOriginLetIn () =
+  let c = { corsDefaults | origins = ["https://app.example"] } in
+  let r = cors c app (preflight "https://app.example") in
+  let a = assertEq r.status 204 "no content" in
+  let b =
+    assertEq
+      (responseHeader "Access-Control-Allow-Origin" r)
+      (Just "https://app.example")
+      "the origin"
+  in
+  let d = assertEq (responseHeader "Vary" r) (Just "Origin") "varies" in
+  assertTrue
+    (S.contains "PUT" (M.unwrapOr "" (responseHeader "Access-Control-Allow-Methods" r)))
+    "the methods"
+
+@test fun corsSaysNothingToAnOriginNotLetIn () =
+  let c = { corsDefaults | origins = ["https://app.example"] } in
+  let p = cors c app (preflight "https://evil.example") in
+  let r = cors c app (request "GET" "/data" |> fromOrigin "https://evil.example") in
+  let a = assertEq (responseHeader "Access-Control-Allow-Origin" p) None "preflight" in
+  let b = assertEq (responseHeader "Access-Control-Allow-Origin" r) None "request" in
+  assertEq (responseText r) "data" "answered all the same: the browser keeps it from the page"
+
+@test fun anyOriginIsNeverLetInWithCredentials () =
+  let anyOrigin = cors corsDefaults app (request "GET" "/" |> fromOrigin "https://x.example") in
+  let a = assertEq (responseHeader "Access-Control-Allow-Origin" anyOrigin) (Just "*") "any" in
+  let c = { corsDefaults | credentials = True } in
+  let r = cors c app (request "GET" "/" |> fromOrigin "https://x.example") in
+  let b = assertEq (responseHeader "Access-Control-Allow-Origin" r) None "not echoed" in
+  let named = { c | origins = ["https://x.example"] } in
+  let n = cors named app (request "GET" "/" |> fromOrigin "https://x.example") in
+  assertEq
+    (
+      responseHeader "Access-Control-Allow-Origin" n,
+      responseHeader "Access-Control-Allow-Credentials" n
+    )
+    (Just "https://x.example", Just "true")
+    "a named origin, with credentials"
+
+@test fun aRequestWithoutAnOriginIsNotTouchedByCors () =
+  let r = cors corsDefaults app (request "GET" "/") in
+  assertEq r.headers [("Content-Type", "text/plain; charset=utf-8")] "as it was"

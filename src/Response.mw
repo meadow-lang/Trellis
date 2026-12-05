@@ -1,0 +1,219 @@
+-- Trellis.Response: what a handler answers, and the ways to build one.
+--
+--   text 200 "hello\n"
+--   json 201 (jObject [("id", jInt 7)])
+--   redirect "/login" |> setCookie (expireCookie "session")
+--
+-- A response is a status, headers in the order they are to be sent, and a
+-- body: bytes, or chunks made as they are sent (`stream`). Building one never
+-- fails; what cannot be sent safely is refused when it is sent (`checkResponse`): a
+-- header whose name is not a token, or whose value has a CR, an LF, a NUL or
+-- another control character in it, so nothing a handler puts in a header can
+-- start a header of its own. A cookie is the exception, being encoded instead:
+-- see `setCookie`.
+
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Json as J
+use Std.Json (Json)
+use Std.Maybe as M
+use Trellis.Url as Url
+
+-- --- the response ------------------------------------------------------------
+
+-- A body: bytes, or a function the server calls for each next chunk, until it
+-- answers `None`. A streamed body is sent `Transfer-Encoding: chunked`.
+@pub data Body
+  = Fixed #[UInt8]
+  | Chunked (() -> Maybe #[UInt8] ! Eff)
+
+@pub record Response = {
+  status : Int,
+  headers : [(String, String)],
+  body : Body
+}
+
+-- `body`, said to be `contentType`.
+@pub fun respond (status : Int) (contentType : String) (body : String) : Response =
+  Response { status, headers = [("Content-Type", contentType)], body = Body.Fixed (S.toBytes body) }
+
+-- `body` as bytes, said to be `contentType`.
+@pub fun bytes (status : Int) (contentType : String) (body : #[UInt8]) : Response =
+  Response { status, headers = [("Content-Type", contentType)], body = Body.Fixed body }
+
+@pub fun text (status : Int) (body : String) : Response =
+  respond status "text/plain; charset=utf-8" body
+
+@pub fun html (status : Int) (body : String) : Response =
+  respond status "text/html; charset=utf-8" body
+
+-- A JSON value, rendered by `Std.Json`.
+@pub fun json (status : Int) (body : Json) : Response =
+  respond status "application/json" (J.render body)
+
+-- A status and nothing else: `status 204`.
+@pub fun status (code : Int) : Response =
+  Response { status = code, headers = [], body = Body.Fixed bytesEmpty }
+
+-- `302 Found`, to `location`.
+@pub fun redirect (location : String) : Response = redirectWith 302 location
+
+-- A redirect of the status given -- 301, 302, 303, 307 or 308 -- to
+-- `location`. A location with a CR or an LF in it is refused when sent.
+@pub fun redirectWith (code : Int) (location : String) : Response =
+  withHeader "Location" location (status code)
+
+-- Chunks, each made by `next` as the last one has been sent, until it
+-- answers `None`.
+@pub fun stream (status : Int) (contentType : String) (next : () -> Maybe #[UInt8] ! Eff)
+    : Response =
+  Response { status, headers = [("Content-Type", contentType)], body = Body.Chunked next }
+
+-- An error as JSON, `{"error": "..."}`: what the request helpers answer with.
+@pub fun jsonError (status : Int) (message : String) : Response =
+  json status (J.jObject [("error", J.jString message)])
+
+-- --- changing one ------------------------------------------------------------
+
+@pub fun withStatus (status : Int) (r : Response) : Response = { r | status = status }
+
+-- `r` with one more header, after those it has.
+@pub fun withHeader (name : String) (value : String) (r : Response) : Response =
+  { r | headers = V.pushBack r.headers (name, value) }
+
+-- `r` with `name` said once, as `value`, in place of any it had.
+@pub fun setHeader (name : String) (value : String) (r : Response) : Response =
+  withHeader name value (withoutHeader name r)
+
+-- `r` without any header called `name`, whatever its case.
+@pub fun withoutHeader (name : String) (r : Response) : Response =
+  let want = S.toLower name in
+  { r | headers = V.filter (\h -> S.toLower (fst h) != want) r.headers }
+
+-- The first header of `r` called `name`, whatever its case.
+@pub fun responseHeader (name : String) (r : Response) : Maybe String =
+  let want = S.toLower name in
+  M.map snd (V.find (\h -> S.toLower (fst h) == want) r.headers)
+
+-- A fixed body's bytes; a streamed one's are not known until it is sent, and
+-- are empty here.
+@pub fun responseBytes (r : Response) : #[UInt8] =
+  match r.body with
+  | Body.Fixed b -> b
+  | Body.Chunked _ -> bytesEmpty
+
+-- A fixed body as text.
+@pub fun responseText (r : Response) : String = S.fromBytes (responseBytes r)
+
+-- --- cookies -----------------------------------------------------------------
+
+-- Whether a browser sends a cookie with a request another site started.
+-- `SameSite=None` is only taken from a secure cookie, so `NoRestriction`
+-- says `Secure` too.
+@derive(Debug, PartialEq)
+@pub data SameSite = Strict | Lax | NoRestriction
+
+-- A cookie to set. `newCookie name value` makes one with the safe defaults --
+-- the whole site, `HttpOnly`, `SameSite=Lax`, gone when the browser closes --
+-- and a record update changes them:
+--
+--   setCookie { newCookie "session" id | secure = True, maxAge = Just 3600 } r
+@pub record Cookie = {
+  name : String,
+  value : String,
+  path : Maybe String,
+  domain : Maybe String,
+  maxAge : Maybe Int,
+  secure : Bool,
+  httpOnly : Bool,
+  sameSite : SameSite
+}
+
+@pub fun newCookie (name : String) (value : String) : Cookie =
+  Cookie {
+    name,
+    value,
+    path = Just "/",
+    domain = None,
+    maxAge = None,
+    secure = False,
+    httpOnly = True,
+    sameSite = SameSite.Lax
+  }
+
+-- A cookie that tells the browser to forget `name` now.
+@pub fun expireCookie (name : String) : Cookie = { newCookie name "" | maxAge = Just 0 }
+
+-- The `Set-Cookie` value for `c`. The name and the value are percent-encoded
+-- (`Trellis.Url.encode`), and so is every byte of a path or a domain but those
+-- an attribute may hold, so whatever they are made of, the header is one
+-- cookie with the attributes it was given: a `;` cannot add an attribute, nor
+-- a CR or an LF a header. `Trellis.Request.cookie` decodes what comes back.
+@pub fun cookieHeader (c : Cookie) : String =
+  let parts =
+    V.concat [
+      ["${Url.encode c.name}=${Url.encode c.value}"],
+      (match c.path with
+       | Just p -> ["Path=${attribute p}"]
+       | None -> []),
+      (match c.domain with
+       | Just d -> ["Domain=${attribute d}"]
+       | None -> []),
+      (match c.maxAge with
+       | Just n -> ["Max-Age=${show (max 0 n)}"]
+       | None -> []),
+      (if c.secure or c.sameSite == SameSite.NoRestriction then ["Secure"] else []),
+      (if c.httpOnly then ["HttpOnly"] else []),
+      [(match c.sameSite with
+       | SameSite.Strict -> "SameSite=Strict"
+       | SameSite.Lax -> "SameSite=Lax"
+       | SameSite.NoRestriction -> "SameSite=None")]
+    ]
+  in S.join "; " parts
+
+-- An attribute's value with `;`, `%`, spaces and control characters escaped.
+fun attribute (s : String) : String = S.fromBytes (attributeFrom (S.toBytes s) 0 bytesEmpty)
+
+fun attributeFrom (b : #[UInt8]) (i : Int) (out : #[UInt8]) : #[UInt8] =
+  if i >= bytesLength b then out
+  else
+    (let n = toInt (arrayGet b i) in
+     if n <= 32 or n == 127 or n == 59 or n == 37 or n == 44 then
+       attributeFrom
+         b
+         (i + 1)
+         (bytesConcat out (S.toBytes (Url.encode (S.fromBytes #[arrayGet b i]))))
+     else attributeFrom b (i + 1) (bytesPush out n))
+
+-- `r`, setting `c`.
+@pub fun setCookie (c : Cookie) (r : Response) : Response =
+  withHeader "Set-Cookie" (cookieHeader c) r
+
+-- --- what may be sent --------------------------------------------------------
+
+-- A header name is a token: letters, digits and ``!#$%&'*+-.^_`|~``.
+@pub fun validName (name : String) : Bool =
+  not (S.isEmpty name) and V.all (\b -> tokenByte (toInt b)) (V.fromArray (S.toBytes name))
+
+fun tokenByte (n : Int) : Bool =
+  (n >= 48 and n <= 57)
+    or (n >= 65 and n <= 90)
+    or (n >= 97 and n <= 122)
+    or V.elem n [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
+
+-- A header value has no control character but a tab: no CR, no LF, no NUL.
+@pub fun validValue (value : String) : Bool =
+  V.all
+    (\b -> (let n = toInt b in n == 9 or (n >= 32 and n != 127)))
+    (V.fromArray (S.toBytes value))
+
+-- `r`, if it can be sent as it is: its status three digits, and every header
+-- a token and a value with no control characters. Otherwise why not.
+@pub fun checkResponse (r : Response) : Result String Response =
+  if r.status < 100 or r.status > 999 then Err "the status ${show r.status} is not three digits"
+  else
+    (match V.find (\h -> not (validName (fst h)) or not (validValue (snd h))) r.headers with
+     | Just (name, _) ->
+         if validName name then Err "the header `${name}` has a control character in its value"
+         else Err "a header's name is not a token"
+     | None -> Ok r)

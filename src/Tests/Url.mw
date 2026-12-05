@@ -1,0 +1,30 @@
+-- Percent-escapes, pairs and segments.
+
+use Std.Test (assertEq)
+use Trellis.Url (decodeSegment, decodeQuery, encode, pairs, segments)
+
+@test fun escapesAreDecodedAndAPlusIsASpaceOnlyInAQuery () =
+  let a = assertEq (decodeSegment "a%20b+c") "a b+c" "a segment keeps its +" in
+  let b = assertEq (decodeQuery "a%20b+c") "a b c" "a query's + is a space" in
+  assertEq (decodeSegment "caf%C3%A9") "café" "escapes are bytes of UTF-8"
+
+@test fun aPercentThatIsNotAnEscapeIsKept () =
+  let a = assertEq (decodeQuery "100%") "100%" "at the end" in
+  let b = assertEq (decodeQuery "%zz") "%zz" "not hexadecimal" in
+  assertEq (decodeQuery "%4") "%4" "one digit"
+
+@test fun encodingIsWhatDecodingReadsBack () =
+  let s = "a b/c;d=e&f\r\ng%é~" in
+  let a = assertEq (decodeSegment (encode s)) s "round trip" in
+  assertEq (encode "a b;\r\n") "a%20b%3B%0D%0A" "everything but the unreserved"
+
+@test fun pairsAreDecodedInOrderRepeatsAndAll () =
+  assertEq
+    (pairs "a=1&b=x+y&c&&a=2&d=%3D%26")
+    [("a", "1"), ("b", "x y"), ("c", ""), ("a", "2"), ("d", "=&")]
+    "pairs"
+
+@test fun aPathIsSegments () =
+  let a = assertEq (segments "/") [] "the root" in
+  let b = assertEq (segments "/a/b") ["a", "b"] "two" in
+  assertEq (segments "/a/") ["a", ""] "a trailing slash"

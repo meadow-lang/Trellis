@@ -1,0 +1,96 @@
+-- Routing: patterns, captures, groups, 404, 405 and HEAD.
+
+use Std.Test (assertEq, assertTrue)
+use Std.Exn (raise, toResult)
+use Std.Maybe as M
+use Trellis.Request
+use Trellis.Response
+use Trellis.Router
+use Trellis.Halt (need, stop)
+
+fun echo (label : String) (r : Request) : Response = text 200 "${label} ${r.method} ${r.params:?}"
+
+def app =
+  router [
+    get "/" (echo "home"),
+    get "/users/:id:int" (echo "user"),
+    post "/users" (\(r : Request) -> text 201 "made"),
+    put "/users/:id:int" (echo "replace"),
+    get "/files/*" (echo "file"),
+    get "/plain" (\(r : Request) -> text 200 "twelve bytes"),
+    get "/hello world" (echo "spaced"),
+    group "/api/:version" [get "/health" (echo "health"), delete "/items/:name" (echo "drop")],
+    get "/need" (\(r : Request) -> text 200 (need (text 400 "say n\n") (queryParam "n" r))),
+    get "/stop" (\(r : Request) -> (let u = stop (text 418 "short\n") in text 200 "long\n"))
+  ]
+
+fun answer (method : String) (target : String) : (Int, String) =
+  let r = app (request method target) in
+  (r.status, responseText r)
+
+@test fun aRouteAnswersWithItsCaptures () =
+  let a = assertEq (answer "GET" "/") (200, "home GET []") "the root" in
+  let b = assertEq (answer "GET" "/users/42") (200, "user GET [(\"id\", \"42\")]") "a number" in
+  let c = assertEq (answer "POST" "/users") (201, "made") "another method" in
+  assertEq (answer "GET" "/hello%20world") (200, "spaced GET []") "a word is matched decoded"
+
+@test fun aNumberCaptureTakesOnlyANumber () =
+  let a = assertEq (fst (answer "GET" "/users/abc")) 404 "a word" in
+  assertEq (fst (answer "GET" "/users/-3")) 200 "a negative number"
+
+@test fun aWildcardTakesTheRestDecoded () =
+  let a = assertEq (answer "GET" "/files/a/b%2Fc") (200, "file GET [(\"*\", \"a/b/c\")]") "many" in
+  assertEq (answer "GET" "/files") (200, "file GET [(\"*\", \"\")]") "none"
+
+@test fun aGroupPrefixesItsRoutesAndCaptures () =
+  let a =
+    assertEq
+      (answer "GET" "/api/v2/health")
+      (200, "health GET [(\"version\", \"v2\")]")
+      "the prefix's capture"
+  in
+  let b =
+    assertEq
+      (answer "DELETE" "/api/v2/items/x%20y")
+      (200, "drop DELETE [(\"version\", \"v2\"), (\"name\", \"x y\")]")
+      "both"
+  in assertEq (fst (answer "GET" "/api/v2")) 404 "the prefix alone"
+
+@test fun noRouteIs404AndATrailingSlashIsNotNothing () =
+  let a = assertEq (answer "GET" "/nowhere") (404, "not found\n") "nowhere" in
+  let b = assertEq (fst (answer "GET" "/users/1/")) 404 "a trailing slash" in
+  let custom = routerOr (\(r : Request) -> text 404 "custom\n") [get "/" (echo "home")] in
+  assertEq (responseText (custom (request "GET" "/x"))) "custom\n" "a router's own 404"
+
+@test fun aPathWithoutTheMethodIs405WithAllow () =
+  let r = app (request "DELETE" "/users/7") in
+  let a = assertEq r.status 405 "405" in
+  let b = assertEq (responseHeader "Allow" r) (Just "GET, HEAD, PUT") "the methods there are" in
+  let p = app (request "GET" "/users") in
+  assertEq (p.status, responseHeader "Allow" p) (405, Just "POST") "only POST"
+
+@test fun headIsGetWithoutABody () =
+  let h = app (request "HEAD" "/plain") in
+  let a = assertEq h.status 200 "answered" in
+  let b = assertEq (responseText h) "" "no body" in
+  let c = assertEq (responseHeader "Content-Length" h) (Just "12") "GET's length" in
+  let p = app (request "HEAD" "/users") in
+  assertEq (p.status, responseHeader "Allow" p) (405, Just "POST") "not for a POST route"
+
+@test fun aHandlerCanStopEarly () =
+  let a = assertEq (answer "GET" "/need") (400, "say n\n") "missing" in
+  let b = assertEq (answer "GET" "/need?n=5") (200, "5") "there" in
+  assertEq (answer "GET" "/stop") (418, "short\n") "stopped"
+
+@test fun aRouteAfterTheOneThatAnswersIsNotRun () =
+  let routes =
+    router [
+      get "/x" (\(r : Request) -> text 200 "first"),
+      get "/x" (\(r : Request) -> raise "the second ran")
+    ]
+  in assertEq
+       (M.map responseText (resultMaybe (toResult (\() -> routes (request "GET" "/x")))))
+       (Just "first")
+       "first"
+
+fun resultMaybe (r : Result e a) : Maybe a = match r with | Ok x -> Just x | Err _ -> None
